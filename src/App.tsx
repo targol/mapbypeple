@@ -27,17 +27,25 @@ import {
   PublicMapBundle,
   RouteRecord,
   StoryRecord,
+  PersonRecord,
 } from './types';
 import { LayerIcon } from './components/LayerIcon';
 import { BarzokMapCanvas } from './components/BarzokMapCanvas';
 import { LocationDetailPanel } from './components/LocationDetailPanel';
 import { ContributionModal } from './components/ContributionModal';
 import { AdminDashboard } from './components/AdminDashboard';
+import { attachHostedMedia } from './utils/hostedMedia';
+import { useHostAuth } from './utils/hostAuth';
+import { InfoDrawer } from './components/InfoDrawer';
+import { LayerAllToggle } from './components/LayerAllToggle';
+import { ReferenceList, parseRefs } from './components/ReferenceList';
+import { ResultsPanel } from './components/ResultsPanel';
+import { buildNeighbourhoodIndex, NEIGHBOURHOOD_LAYER_ID } from './utils/neighbourhood';
 import { WalkGuide } from './components/WalkGuide';
 import { useGeolocation } from './hooks/useGeolocation';
 import { embedUrl as buildEmbedUrl, isAdminLocation, setQueryParam, slugFromLocation } from './utils/urls';
 
-type PublicSection = 'map' | 'stories' | 'people' | 'about' | 'admin';
+type PublicSection = 'map' | 'stories' | 'people' | 'admin';
 
 function safeParseJson<T>(raw: string | undefined | null, fallback: T): T {
   if (!raw) return fallback;
@@ -84,6 +92,13 @@ function BarzokAppContent() {
 
   // Search & Map/List View Toggle
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const [resultsOpen, setResultsOpen] = useState(false);
+  const [showHoods, setShowHoods] = useState(true);
+  const [railStory, setRailStory] = useState<StoryRecord | null>(null);
+  const [railPerson, setRailPerson] = useState<PersonRecord | null>(null);
+  const hostAuth = useHostAuth();
+  const showAdminLink = !hostAuth || hostAuth.mode !== 'wordpress' || hostAuth.canEdit;
+  const [hoodFilter, setHoodFilter] = useState<string>('');
   const [viewMode, setViewMode] = useState<'map' | 'list'>('map');
 
   // Selected Place, Active Walking Route & Story Modal
@@ -102,8 +117,10 @@ function BarzokAppContent() {
   const geo = useGeolocation();
   const [walkOpen, setWalkOpen] = useState<boolean>(false);
   const [walkFocusId, setWalkFocusId] = useState<string | null>(null);
+  const [followUser, setFollowUser] = useState<boolean>(false);
 
-  const setAllLayers = (on: boolean) =>
+  const setAllLayers = (on: boolean) => {
+    setResultsOpen(true);
     setEnabledLayerIds(() => {
       const next: Record<string, boolean> = {};
       bundle.layers.forEach((l) => {
@@ -111,22 +128,15 @@ function BarzokAppContent() {
       });
       return next;
     });
+  };
 
   const allNoneBar = (
-    <div className="flex items-center gap-2 px-1 pb-1.5 text-xs font-semibold">
-      <button type="button" onClick={() => setAllLayers(true)} className="px-2.5 py-1 rounded-md bg-[#254B36] text-[#F5F2E9]">
-        {lang === 'fa' ? 'روشن کردن همه' : 'Show all'}
-      </button>
-      <button type="button" onClick={() => setAllLayers(false)} className="px-2.5 py-1 rounded-md bg-[#EBE6DF] text-[#1C1917]">
-        {lang === 'fa' ? 'خاموش کردن همه' : 'Hide all'}
-      </button>
-    </div>
+    <LayerAllToggle lang={lang} total={bundle.layers.length} on={bundle.layers.filter((l) => enabledLayerIds[l.id]).length} onChange={setAllLayers} />
   );
 
   const startRoute = (rt: RouteRecord | null) => {
     setActiveRoute(rt);
     setWalkOpen(Boolean(rt));
-    if (rt) geo.start();
   };
 
   // Sync HTML dir and lang attributes
@@ -157,6 +167,7 @@ function BarzokAppContent() {
     setLoadError(null);
     try {
       const data = await apiRequest<PublicMapBundle>('GET', '/api/public/map-bundle');
+      await attachHostedMedia(data.places);
       setBundle(data);
 
       // Initialize layer visibility from DB layers
@@ -191,17 +202,53 @@ function BarzokAppContent() {
   // Select a place and update URL to /place/:slug (unless in /embed mode)
   const handleSelectPlace = (place: PlaceRecord | null) => {
     setSelectedPlace(place);
+    if (place) {
+      setRailStory(null);
+      setRailPerson(null);
+    }
     if (!isEmbedMode) setQueryParam('place', place ? place.slug : null);
   };
 
   const navigateToSection = (section: PublicSection) => {
     setActiveSection(section);
+    setRailStory(null);
+    setRailPerson(null);
+    if (section === 'map') setViewMode('map');
     setQueryParam('place', null);
     setQueryParam('admin', section === 'admin' ? '1' : null, true);
     setPathname(window.location.pathname);
   };
 
   // Filter places by enabled thematic layers AND search query (including matching people & stories)
+  const hoodByPlace = useMemo(() => buildNeighbourhoodIndex(bundle.places), [bundle.places]);
+  const hoodCounts = useMemo(() => {
+    const c: Record<string, number> = {};
+    Object.values(hoodByPlace).forEach((h) => (c[h.id] = (c[h.id] || 0) + 1));
+    return c;
+  }, [hoodByPlace]);
+  const hoodList = useMemo(() => bundle.places.filter((p) => p.layerId === NEIGHBOURHOOD_LAYER_ID), [bundle.places]);
+
+  const q0 = searchQuery.trim().toLowerCase();
+  const storyList = useMemo(
+    () =>
+      bundle.stories.filter(
+        (st) => !q0 || [st.titleFa, st.titleEn, st.narratorName, st.summaryFa, st.contentFa].some((v) => (v ?? '').toLowerCase().includes(q0))
+      ),
+    [bundle.stories, q0]
+  );
+  const peopleList = useMemo(
+    () => bundle.people.filter((pe) => !q0 || [pe.nameFa, pe.nameEn, pe.occupationFa, pe.bioFa].some((v) => (v ?? '').toLowerCase().includes(q0))),
+    [bundle.people, q0]
+  );
+  const railPlaces = useMemo(() => {
+    const ids = railStory
+      ? bundle.placeStories.filter((x) => x.storyId === railStory.id).map((x) => x.placeId)
+      : railPerson
+        ? bundle.placePeople.filter((x) => x.personId === railPerson.id).map((x) => x.placeId)
+        : [];
+    return bundle.places.filter((p) => ids.includes(p.id));
+  }, [railStory, railPerson, bundle.places, bundle.placeStories, bundle.placePeople]);
+
   const filteredPlaces = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
 
@@ -243,9 +290,13 @@ function BarzokAppContent() {
       const primaryActive = place.layerId ? enabledLayerIds[place.layerId] : true;
       const secondaryActive = extraIds.some((id) => enabledLayerIds[id]);
 
-      if (!primaryActive && !secondaryActive) {
+      const isChosenHood = Boolean(hoodFilter) && place.id === hoodFilter;
+
+      if (!primaryActive && !secondaryActive && !isChosenHood) {
         return false;
       }
+
+      if (hoodFilter && !isChosenHood && hoodByPlace[place.id]?.id !== hoodFilter) return false;
 
       if (!q) return true;
 
@@ -253,6 +304,7 @@ function BarzokAppContent() {
         place.nameFa.toLowerCase().includes(q) ||
         (place.nameEn && place.nameEn.toLowerCase().includes(q)) ||
         place.category.toLowerCase().includes(q) ||
+        (hoodByPlace[place.id]?.nameFa ?? '').toLowerCase().includes(q) ||
         place.shortIntroFa.toLowerCase().includes(q) ||
         place.fullDescriptionFa.toLowerCase().includes(q) ||
         Boolean(matchedPlaceIdsFromPeopleOrStories[place.id]);
@@ -267,6 +319,8 @@ function BarzokAppContent() {
     bundle.placeStories,
     enabledLayerIds,
     searchQuery,
+    hoodFilter,
+    hoodByPlace,
   ]);
 
   const hasDemoRecords = useMemo(
@@ -285,8 +339,11 @@ function BarzokAppContent() {
         onStartGps={geo.start}
         onFocusPlace={(p) => setWalkFocusId(p.id)}
         onOpenDetails={(p) => handleSelectPlace(p)}
+        followUser={followUser}
+        onFollowChange={setFollowUser}
         onClose={() => {
           setWalkFocusId(null);
+          setFollowUser(false);
           setWalkOpen(false);
           setActiveRoute(null);
         }}
@@ -305,262 +362,83 @@ function BarzokAppContent() {
     );
   }
 
-  // WordPress / Elementor Embed View (/embed) — Full-viewport map with zero header/footer
-  if (isEmbedMode) {
-    return (
-      <div className="w-screen h-screen overflow-hidden flex flex-col bg-[#F5F2E9]">
-        <div className="relative flex-1 flex overflow-hidden">
-          {/* Floating Layer & Search Overlay inside Embed View */}
-          <div className="absolute top-3 right-3 z-20 w-72 max-w-[calc(100vw-24px)] bg-[#F5F2E9]/95 backdrop-blur-sm border border-[#806B50]/30 rounded-xl shadow-md overflow-hidden">
-            <div className="p-2.5 border-b border-[#806B50]/20 flex items-center gap-2">
-              <div className="relative flex-1">
-                <Search className="w-3.5 h-3.5 text-[#806B50] absolute top-1/2 -translate-y-1/2 start-2.5" />
-                <input
-                  type="text"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder={lang === 'fa' ? 'جستجو در نقشه برزک...' : 'Search Barzok map...'}
-                  className="w-full ps-8 pe-2.5 py-1.5 rounded-lg bg-white border border-[#806B50]/25 text-xs focus:outline-none focus:border-[#254B36]"
-                />
-              </div>
-              <button
-                type="button"
-                onClick={() => setLayerPanelOpen((prev) => !prev)}
-                className="p-1.5 rounded-lg bg-[#EBE6DF] text-[#254B36] hover:bg-[#D6CEBE]"
-                title={lang === 'fa' ? 'لایه‌های نقشه' : 'Map Layers'}
-              >
-                <Layers className="w-4 h-4" />
-              </button>
-            </div>
-
-            {layerPanelOpen && (
-              <div className="p-2.5 max-h-60 overflow-y-auto space-y-1">
-                {allNoneBar}
-                {bundle.layers.map((layer) => {
-                  const checked = Boolean(enabledLayerIds[layer.id]);
-                  return (
-                    <label
-                      key={layer.id}
-                      className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg hover:bg-[#EBE6DF]/70 cursor-pointer text-xs"
-                    >
-                      <div className="flex items-center gap-2 truncate">
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={() =>
-                            setEnabledLayerIds((prev) => ({
-                              ...prev,
-                              [layer.id]: !prev[layer.id],
-                            }))
-                          }
-                          className="accent-[#254B36]"
-                        />
-                        <span
-                          style={{ backgroundColor: layer.color }}
-                          className="w-5 h-5 rounded-full text-white flex items-center justify-center shrink-0"
-                        >
-                          <LayerIcon name={layer.icon} className="w-3 h-3" />
-                        </span>
-                        <span className="truncate font-medium text-[#1C1917]">
-                          {lang === 'fa' ? layer.nameFa : layer.nameEn || layer.nameFa}
-                        </span>
-                      </div>
-                    </label>
-                  );
-                })}
-              </div>
-            )}
-            {bundle.routes.length > 0 && (
-              <div className="p-2.5 border-t border-[#806B50]/20 space-y-1">
-                {bundle.routes.map((rt) => (
-                  <button
-                    key={rt.id}
-                    type="button"
-                    onClick={() => startRoute(activeRoute?.id === rt.id ? null : rt)}
-                    className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg bg-[#254B36] text-[#F5F2E9] text-xs font-semibold"
-                  >
-                    <RouteIcon className="w-4 h-4 shrink-0" />
-                    <span className="truncate">
-                      {lang === 'fa' ? 'شروع پیاده‌روی: ' : 'Start walk: '}
-                      {lang === 'fa' ? rt.titleFa : rt.titleEn || rt.titleFa}
-                    </span>
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
-
-          <div className="flex-1 h-full relative">
-            <BarzokMapCanvas
-              lang={lang}
-              layers={bundle.layers}
-              places={filteredPlaces}
-              allPlaces={bundle.places}
-              activeRoute={activeRoute}
-              selectedPlaceId={selectedPlace?.id || walkFocusId}
-              onSelectPlace={handleSelectPlace}
-              userPosition={geo.position}
-              onLocateMe={geo.start}
-            />
-            {walkGuide}
-          </div>
-
-          {selectedPlace && (
-            <LocationDetailPanel
-              lang={lang}
-              place={selectedPlace}
-              layers={bundle.layers}
-              allPlaces={bundle.places}
-              people={bundle.people}
-              stories={bundle.stories}
-              events={bundle.events}
-              placePeople={bundle.placePeople}
-              placeStories={bundle.placeStories}
-              onClose={() => handleSelectPlace(null)}
-              onSelectPlace={handleSelectPlace}
-              onSelectStory={(st) => setSelectedStoryModal(st)}
-            />
-          )}
-        </div>
-      </div>
-    );
-  }
+  const resultsPanel = (
+    <ResultsPanel
+      lang={lang}
+      places={filteredPlaces}
+      layers={bundle.layers}
+      hoodByPlace={hoodByPlace}
+      selectedId={selectedPlace?.id || null}
+      open={resultsOpen}
+      onOpenChange={setResultsOpen}
+      onSelect={(p) => handleSelectPlace(p)}
+    />
+  );
 
   // `?embed=1` works on any static host (no server rewrite needed, unlike `/embed`).
   const embedUrl = buildEmbedUrl();
   const iframeSnippet = `<iframe src="${embedUrl}" width="100%" height="680" style="border:0; border-radius: 12px; overflow: hidden;" allow="geolocation" allowfullscreen loading="lazy" referrerpolicy="no-referrer-when-downgrade" title="مردمنگار برزک | Barzok People Map"></iframe>`;
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#F5F2E9] text-[#1C1917]">
-      {/* Strict 3-Zone Top Bar Contract (frontend-design §2) */}
-      <header className="flex items-center justify-between gap-8 px-6 py-3.5 bg-[#F5F2E9] border-b border-[#806B50]/25 shrink-0 z-30">
-        {/* Zone 1: Single text element wordmark */}
-        <a
-          href="?"
-          onClick={(e) => {
-            e.preventDefault();
-            navigateToSection('map');
-          }}
-          className="text-xl font-bold tracking-tight text-[#254B36] whitespace-nowrap shrink-0"
-        >
-          {lang === 'fa' ? 'مردمنگار برزک' : 'Barzok People Map'}
-        </a>
-
-        {/* Zone 2: 4–5 concise single-line text navigation links */}
-        <nav className="hidden md:flex items-center gap-7 text-sm font-medium text-[#57534E]">
-          <button
-            type="button"
-            onClick={() => navigateToSection('map')}
-            className={`hover:text-[#254B36] transition-colors whitespace-nowrap shrink-0 ${
-              activeSection === 'map'
-                ? 'text-[#254B36] font-semibold underline underline-offset-8 decoration-[#D6A83F] decoration-2'
-                : ''
-            }`}
+    <div className="h-dvh overflow-hidden flex flex-col bg-[#F5F2E9] text-[#1C1917]">
+      {/* Header: title + subtitle on one line, actions on the other side */}
+      <header className="flex items-center justify-between gap-3 px-4 py-2 bg-[#F5F2E9] border-b border-[#806B50]/25 shrink-0 z-30">
+        <div className="flex items-baseline gap-x-3 min-w-0 flex-wrap">
+          <a
+            href="?"
+            onClick={(e) => {
+              e.preventDefault();
+              navigateToSection('map');
+            }}
+            className="text-lg font-bold tracking-tight text-[#254B36] whitespace-nowrap"
           >
-            {lang === 'fa' ? 'نقشه' : 'Map'}
-          </button>
-          <button
-            type="button"
-            onClick={() => navigateToSection('stories')}
-            className={`hover:text-[#254B36] transition-colors whitespace-nowrap shrink-0 ${
-              activeSection === 'stories'
-                ? 'text-[#254B36] font-semibold underline underline-offset-8 decoration-[#D6A83F] decoration-2'
-                : ''
-            }`}
-          >
-            {lang === 'fa' ? 'داستان‌ها' : 'Stories'}
-          </button>
-          <button
-            type="button"
-            onClick={() => navigateToSection('people')}
-            className={`hover:text-[#254B36] transition-colors whitespace-nowrap shrink-0 ${
-              activeSection === 'people'
-                ? 'text-[#254B36] font-semibold underline underline-offset-8 decoration-[#D6A83F] decoration-2'
-                : ''
-            }`}
-          >
-            {lang === 'fa' ? 'مردم و مشاغل' : 'People & Crafts'}
-          </button>
-          <button
-            type="button"
-            onClick={() => navigateToSection('about')}
-            className={`hover:text-[#254B36] transition-colors whitespace-nowrap shrink-0 ${
-              activeSection === 'about'
-                ? 'text-[#254B36] font-semibold underline underline-offset-8 decoration-[#D6A83F] decoration-2'
-                : ''
-            }`}
-          >
-            {lang === 'fa' ? 'درباره پروژه' : 'About Project'}
-          </button>
+            {lang === 'fa' ? 'نقشه مردم‌نگار برزک' : 'Barzok People Map'}
+          </a>
+          <span className="hidden sm:inline text-[11px] text-[#57534E] truncate">
+            {lang === 'fa'
+              ? 'نگاشتی زنده از زندگی، فرهنگ، آیین‌ها و خاطرات مردم برزک'
+              : 'A living map of the life, culture, rituals and memories of Barzok'}
+          </span>
+        </div>
+        <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
             onClick={() => setLang((prev) => (prev === 'fa' ? 'en' : 'fa'))}
-            className="hover:text-[#254B36] transition-colors whitespace-nowrap shrink-0 text-xs font-mono-num"
+            className="px-2 py-1.5 text-xs font-mono-num rounded-lg border border-[#806B50]/30 hover:bg-[#EBE6DF]"
           >
-            {lang === 'fa' ? 'EN / فارسی' : 'فارسی / EN'}
+            {lang === 'fa' ? 'EN' : 'فارسی'}
           </button>
-        </nav>
-
-        {/* Zone 3: 1 primary action */}
-        <div className="flex items-center gap-3 shrink-0">
+          {isEmbedMode && hostAuth?.canEdit && (
+            <a href="?admin=1" target="_blank" rel="noopener noreferrer" className="px-3 py-1.5 text-xs font-semibold text-[#254B36] border border-[#254B36] rounded-lg whitespace-nowrap">
+              ✎ {lang === 'fa' ? 'ویرایش' : 'Edit'}
+            </a>
+          )}
+          {!isEmbedMode && showAdminLink && (
+            <button type="button" onClick={() => navigateToSection('admin')} className="px-3 py-1.5 text-xs font-semibold text-[#254B36] border border-[#254B36] rounded-lg whitespace-nowrap">
+              ✎ {lang === 'fa' ? 'ویرایش' : 'Edit'}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setContributionOpen(true)}
-            className="px-4 py-2 text-xs font-medium text-[#F5F2E9] bg-[#254B36] rounded-lg hover:bg-[#1d3b2a] transition-colors whitespace-nowrap shrink-0"
+            className="px-3 py-1.5 text-xs font-medium text-[#F5F2E9] bg-[#254B36] rounded-lg hover:bg-[#1d3b2a] whitespace-nowrap"
           >
             {lang === 'fa' ? 'ثبت مشارکت مردمی' : 'Contribute Memory'}
           </button>
         </div>
       </header>
 
-      {/* Subtitle & Workspace Control Strip below the fold/header */}
-      <div className="px-6 py-2.5 bg-[#EBE6DF]/80 border-b border-[#806B50]/20 flex items-center justify-between gap-4 flex-wrap text-xs">
-        <div className="flex items-center gap-3 text-[#57534E]">
-          <span className="font-medium text-[#1C1917]">
-            {lang === 'fa'
-              ? 'نقشه زنده حافظه، فرهنگ و زندگی مردم برزک'
-              : 'Living Map of Memory, Culture, and Everyday Life in Barzok'}
-          </span>
-          {hasDemoRecords && (
-            <>
-              <span aria-hidden="true">·</span>
-              <span className="text-[#806B50] flex items-center gap-1">
-                <AlertTriangle className="w-3.5 h-3.5 text-[#D6A83F]" />
-                {lang === 'fa'
-                  ? 'حالت نمایشی (شامل رکوردهای نمونه آزمایشی — قابل مدیریت در پنل مدیر)'
-                  : 'Demo Mode Active (Sample records clearly labeled — manageable in /admin)'}
-              </span>
-            </>
-          )}
-        </div>
-
-        {/* Mobile Nav + Discreet Admin Link */}
-        <div className="flex items-center gap-4">
-          <div className="flex md:hidden items-center gap-3 text-xs font-medium">
-            <button type="button" onClick={() => navigateToSection('map')}>
-              {lang === 'fa' ? 'نقشه' : 'Map'}
-            </button>
-            <button type="button" onClick={() => navigateToSection('stories')}>
-              {lang === 'fa' ? 'داستان‌ها' : 'Stories'}
-            </button>
-            <button type="button" onClick={() => navigateToSection('about')}>
-              {lang === 'fa' ? 'درباره' : 'About'}
-            </button>
-            <button
-              type="button"
-              onClick={() => setLang((prev) => (prev === 'fa' ? 'en' : 'fa'))}
-            >
-              {lang === 'fa' ? 'EN' : 'فا'}
-            </button>
-          </div>
-          <button
-            type="button"
-            onClick={() => navigateToSection('admin')}
-            className="text-xs text-[#806B50] hover:text-[#254B36] transition-colors whitespace-nowrap"
-          >
-            {lang === 'fa' ? 'ورود مدیران (/admin)' : 'Admin Login (/admin)'}
+      {/* Mobile section switcher (desktop uses the sidebar menu) */}
+      <div className="md:hidden flex items-center gap-4 px-4 py-1.5 bg-[#EBE6DF]/80 border-b border-[#806B50]/20 text-xs font-medium">
+        {([
+          ['map', lang === 'fa' ? 'نقشه' : 'Map'],
+          ['stories', lang === 'fa' ? 'داستان‌ها' : 'Stories'],
+          ['people', lang === 'fa' ? 'مردم و مشاغل' : 'People'],
+        ] as [PublicSection, string][]).map(([k, label]) => (
+          <button key={k} type="button" onClick={() => navigateToSection(k)} className={activeSection === k ? 'text-[#254B36] font-bold underline underline-offset-4 decoration-[#D6A83F]' : ''}>
+            {label}
           </button>
-        </div>
+        ))}
       </div>
 
       {/* Coordinate Picking Banner when user is selecting a point for Community Contribution */}
@@ -585,21 +463,17 @@ function BarzokAppContent() {
       )}
 
       {/* SECTION 1: INTERACTIVE MAP & LIST INTERFACE */}
-      {activeSection === 'map' && (
-        <main className="flex-1 flex flex-col md:flex-row relative overflow-hidden min-h-[calc(100vh-125px)]">
+      {(activeSection === 'map' || activeSection === 'stories' || activeSection === 'people') && (
+        <main className={`${activeSection === 'map' ? 'flex' : 'hidden md:flex'} flex-1 min-h-0 flex-col md:flex-row relative overflow-hidden`}>
           {/* Collapsible Layer & Search Sidebar (Desktop) */}
           <div
-            className={`hidden md:flex flex-col bg-[#F5F2E9] border-e border-[#806B50]/25 transition-all duration-200 z-20 shrink-0 ${
-              layerPanelOpen ? 'w-80 lg:w-88' : 'w-14'
+            className={`hidden md:flex flex-col bg-[#F5F2E9] ${
+              'border-e'
+            } border-[#806B50]/25 transition-all duration-200 z-20 shrink-0 ${
+              layerPanelOpen ? 'w-72' : 'w-12'
             }`}
           >
             <div className="p-3.5 border-b border-[#806B50]/20 flex items-center justify-between">
-              {layerPanelOpen && (
-                <span className="text-sm font-bold text-[#1C1917] flex items-center gap-2">
-                  <Layers className="w-4 h-4 text-[#254B36]" />
-                  <span>{lang === 'fa' ? 'لایه‌های موضوعی و فیلتر' : 'Thematic Layers'}</span>
-                </span>
-              )}
               <button
                 type="button"
                 onClick={() => setLayerPanelOpen((prev) => !prev)}
@@ -611,25 +485,47 @@ function BarzokAppContent() {
             </div>
 
             {layerPanelOpen && (
+              <nav className="px-4 py-3 border-b border-[#806B50]/20 space-y-2" aria-label="menu">
+                <div className="flex flex-wrap gap-x-4 gap-y-1.5 text-sm font-medium">
+                  {([
+                    ['map', lang === 'fa' ? 'نقشه' : 'Map', activeSection === 'map' && viewMode === 'map'],
+                    ['stories', lang === 'fa' ? 'داستان‌ها' : 'Stories', activeSection === 'stories'],
+                    ['people', lang === 'fa' ? 'مردم و مشاغل' : 'People & Crafts', activeSection === 'people'],
+                  ] as [string, string, boolean][]).map(([k, label, active]) => (
+                    <button
+                      key={k}
+                      type="button"
+                      data-nav={k}
+                      onClick={() => {
+                        if (k === 'list') {
+                          navigateToSection('map');
+                          setViewMode('list');
+                        } else navigateToSection(k as PublicSection);
+                      }}
+                      className={active ? 'text-[#254B36] font-bold underline underline-offset-8 decoration-[#D6A83F] decoration-2' : 'hover:text-[#254B36]'}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </nav>
+            )}
+
+            {layerPanelOpen && (
               <div className="flex-1 overflow-y-auto p-4 space-y-5">
                 {/* Search Input */}
                 <div className="space-y-2">
-                  <label className="block text-xs font-semibold text-[#57534E]">
-                    {lang === 'fa'
-                      ? 'جستجوی مکان، پیشه، شخص یا داستان'
-                      : 'Search Places, People & Stories'}
-                  </label>
                   <div className="relative">
                     <Search className="w-4 h-4 text-[#806B50] absolute top-1/2 -translate-y-1/2 start-3" />
                     <input
                       type="text"
                       value={searchQuery}
-                      onChange={(e) => setSearchQuery(e.target.value)}
-                      placeholder={
-                        lang === 'fa'
-                          ? 'جستجو در برزک...'
-                          : 'Search Barzok heritage...'
-                      }
+                      onChange={(e) => {
+                        setSearchQuery(e.target.value);
+                        if (e.target.value.trim()) setResultsOpen(true);
+                      }}
+                      placeholder={lang === 'fa' ? 'جستجوی مکان، پیشه، شخص یا داستان' : 'Search places, people, stories'}
+                      aria-label={lang === 'fa' ? 'جستجوی مکان، پیشه، شخص یا داستان' : 'Search places, people, stories'}
                       className="w-full ps-9 pe-8 py-2 rounded-lg bg-white border border-[#806B50]/30 text-xs text-[#1C1917] focus:outline-none focus:border-[#254B36]"
                     />
                     {searchQuery && (
@@ -642,39 +538,42 @@ function BarzokAppContent() {
                       </button>
                     )}
                   </div>
+                  {activeSection === 'map' && (
+                    <>
+                  {hoodList.length > 0 && (
+                    <select
+                      value={hoodFilter}
+                      onChange={(e) => {
+                        setHoodFilter(e.target.value);
+                        setResultsOpen(true);
+                      }}
+                      aria-label={lang === 'fa' ? 'فیلتر محله' : 'Neighbourhood filter'}
+                      className="mt-2 w-full px-2.5 py-2 rounded-lg bg-white border border-[#806B50]/30 text-xs text-[#1C1917]"
+                    >
+                      <option value="">{lang === 'fa' ? 'همه‌ی محله‌ها' : 'All neighbourhoods'}</option>
+                      {hoodList.map((h) => (
+                        <option key={h.id} value={h.id}>
+                          {lang === 'fa' ? h.nameFa : h.nameEn || h.nameFa} ({hoodCounts[h.id] || 0})
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                  {hoodFilter && !hoodCounts[hoodFilter] && (
+                    <p className="mt-2 text-[11px] leading-relaxed text-[#7a5a0a] bg-[#D6A83F]/20 rounded-lg p-2">
+                      هنوز هیچ مکانی به این محله اختصاص داده نشده است. در پنل مدیریت، برای هر مکان «محله» را انتخاب کنید یا مرز محله را طوری بکشید که مکان‌ها داخلش بیفتند.
+                    </p>
+                  )}
+                    </>
+                  )}
                 </div>
 
-                {/* Map / List View Segmented Control */}
-                <div className="flex items-center gap-1 p-1 bg-[#EBE6DF] rounded-lg">
-                  <button
-                    type="button"
-                    onClick={() => setViewMode('map')}
-                    className={`flex-1 flex items-center justify-center gap-1.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                      viewMode === 'map'
-                        ? 'bg-[#254B36] text-[#F5F2E9] shadow-sm'
-                        : 'text-[#57534E] hover:text-[#1C1917]'
-                    }`}
-                  >
-                    <MapIcon className="w-3.5 h-3.5" />
-                    <span>{lang === 'fa' ? 'نمای نقشه' : 'Map View'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setViewMode('list')}
-                    className={`flex-1 flex items-center justify-center gap-1.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                      viewMode === 'list'
-                        ? 'bg-[#254B36] text-[#F5F2E9] shadow-sm'
-                        : 'text-[#57534E] hover:text-[#1C1917]'
-                    }`}
-                  >
-                    <List className="w-3.5 h-3.5" />
-                    <span>
-                      {lang === 'fa'
-                        ? `نمای فهرست (${filteredPlaces.length})`
-                        : `List View (${filteredPlaces.length})`}
-                    </span>
-                  </button>
-                </div>
+                {activeSection === 'map' && (
+                  <>
+                {/* Neighbourhood borders + names on the map */}
+                <label className="flex items-center gap-2 text-xs font-semibold text-[#57534E] cursor-pointer">
+                  <input type="checkbox" checked={showHoods} onChange={(e) => setShowHoods(e.target.checked)} className="accent-[#254B36] w-4 h-4" />
+                  {lang === 'fa' ? 'مرز و نام محله‌ها' : 'Neighbourhood borders & names'}
+                </label>
 
                 {/* Dynamic Thematic Layers from Database */}
                 <div className="space-y-2">
@@ -682,23 +581,7 @@ function BarzokAppContent() {
                     <span className="text-xs font-semibold text-[#57534E]">
                       {lang === 'fa' ? 'لایه‌های نقشه' : 'Map Layers'}
                     </span>
-                    <div className="flex items-center gap-2 text-[11px]">
-                      <button
-                        type="button"
-                        onClick={() => setAllLayers(true)}
-                        className="px-2 py-0.5 rounded bg-[#254B36] text-[#F5F2E9] font-semibold"
-                      >
-                        {lang === 'fa' ? 'روشن کردن همه' : 'Show all'}
-                      </button>
-                      <span>·</span>
-                      <button
-                        type="button"
-                        onClick={() => setAllLayers(false)}
-                        className="px-2 py-0.5 rounded bg-[#EBE6DF] text-[#1C1917] font-semibold"
-                      >
-                        {lang === 'fa' ? 'خاموش کردن همه' : 'Hide all'}
-                      </button>
-                    </div>
+                    <LayerAllToggle lang={lang} total={bundle.layers.length} on={bundle.layers.filter((l) => enabledLayerIds[l.id]).length} onChange={setAllLayers} />
                   </div>
 
                   {loading ? (
@@ -733,12 +616,13 @@ function BarzokAppContent() {
                               <input
                                 type="checkbox"
                                 checked={checked}
-                                onChange={() =>
+                                onChange={() => {
+                                  setResultsOpen(true);
                                   setEnabledLayerIds((prev) => ({
                                     ...prev,
                                     [layer.id]: !prev[layer.id],
-                                  }))
-                                }
+                                  }));
+                                }}
                                 className="mt-1 accent-[#254B36]"
                               />
                               <div
@@ -811,30 +695,84 @@ function BarzokAppContent() {
                     </div>
                   </div>
                 )}
+                  </>
+                )}
+                {activeSection === 'stories' && (
+                  <ul className="space-y-1.5" data-testid="story-list">
+                    {storyList.length === 0 && <li className="text-xs text-[#806B50]">{lang === 'fa' ? 'موردی پیدا نشد.' : 'Nothing found.'}</li>}
+                    {storyList.map((st) => (
+                      <li key={st.id}>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedPlace(null);
+                            setRailPerson(null);
+                            setRailStory(st);
+                          }}
+                          className={`w-full text-start p-2.5 rounded-lg border text-xs transition-colors ${
+                            railStory?.id === st.id ? 'bg-[#254B36] text-[#F5F2E9] border-[#254B36]' : 'bg-white border-[#806B50]/25 hover:bg-[#EBE6DF]'
+                          }`}
+                        >
+                          <div className="font-semibold">{lang === 'fa' ? st.titleFa : st.titleEn || st.titleFa}</div>
+                          <div className={`mt-0.5 line-clamp-2 ${railStory?.id === st.id ? 'text-[#F5F2E9]/80' : 'text-[#806B50]'}`}>
+                            {st.narratorName ? `${st.narratorName} · ` : ''}
+                            {st.summaryFa}
+                          </div>
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {activeSection === 'people' && (
+                  <ul className="space-y-1.5" data-testid="people-list">
+                    {peopleList.length === 0 && <li className="text-xs text-[#806B50]">{lang === 'fa' ? 'موردی پیدا نشد.' : 'Nothing found.'}</li>}
+                    {peopleList.map((pe) => (
+                      <li key={pe.id}>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedPlace(null);
+                            setRailStory(null);
+                            setRailPerson(pe);
+                          }}
+                          className={`w-full text-start p-2.5 rounded-lg border text-xs transition-colors ${
+                            railPerson?.id === pe.id ? 'bg-[#254B36] text-[#F5F2E9] border-[#254B36]' : 'bg-white border-[#806B50]/25 hover:bg-[#EBE6DF]'
+                          }`}
+                        >
+                          <div className="font-semibold">{lang === 'fa' ? pe.nameFa : pe.nameEn || pe.nameFa}</div>
+                          <div className={`mt-0.5 ${railPerson?.id === pe.id ? 'text-[#F5F2E9]/80' : 'text-[#806B50]'}`}>{pe.occupationFa}</div>
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
               </div>
             )}
           </div>
 
           {/* Center Map or List Canvas */}
-          <div className="flex-1 relative flex flex-col min-h-[520px]">
+          <div className="flex-1 min-w-0 relative flex flex-col min-h-[320px]">
             {loadError && (
               <div className="p-3 bg-red-50 border-b border-red-200 text-red-800 text-xs text-center">
                 {loadError}
               </div>
             )}
 
-            {viewMode === 'map' ? (
+            {viewMode === 'map' || activeSection !== 'map' ? (
               <div className="flex-1 w-full h-full relative">
                 <BarzokMapCanvas
                   lang={lang}
                   layers={bundle.layers}
-                  places={filteredPlaces}
+                  places={railStory || railPerson ? railPlaces : filteredPlaces}
                   allPlaces={bundle.places}
+                  showHoods={showHoods}
                   activeRoute={activeRoute}
                   selectedPlaceId={selectedPlace?.id || walkFocusId}
                   onSelectPlace={(p) => handleSelectPlace(p)}
                   userPosition={geo.position}
                   onLocateMe={geo.start}
+                  followUser={followUser}
+                  onFollowChange={setFollowUser}
                   pickMode={pickingForContribution}
                   pickedCoords={pickedContributionCoords}
                   onPickCoords={(coords) => {
@@ -843,6 +781,7 @@ function BarzokAppContent() {
                     setContributionOpen(true);
                   }}
                 />
+                {activeSection === 'map' && resultsPanel}
                 {walkGuide}
               </div>
             ) : (
@@ -911,6 +850,39 @@ function BarzokAppContent() {
               </div>
             )}
 
+          {(railStory || railPerson) && (
+              <InfoDrawer
+                lang={lang}
+                story={railStory}
+                person={railPerson}
+                places={railPlaces}
+                onClose={() => {
+                  setRailStory(null);
+                  setRailPerson(null);
+                }}
+                onSelectPlace={(p) => handleSelectPlace(p)}
+              />
+            )}
+
+            {/* Location Detail Panel (Right Drawer on Desktop / Full Sheet on Mobile) */}
+            {selectedPlace && (
+              <LocationDetailPanel
+                lang={lang}
+                place={selectedPlace}
+                layers={bundle.layers}
+                allPlaces={bundle.places}
+                people={bundle.people}
+                stories={bundle.stories}
+                events={bundle.events}
+                placePeople={bundle.placePeople}
+                placeStories={bundle.placeStories}
+                neighbourhood={hoodByPlace[selectedPlace.id] ?? null}
+                onClose={() => handleSelectPlace(null)}
+                onSelectPlace={(p) => handleSelectPlace(p)}
+                onSelectStory={(st) => setSelectedStoryModal(st)}
+              />
+            )}
+
             {/* Mobile Bottom Sheet Trigger Bar (Respects 15% mobile sticky cap) */}
             <div className="md:hidden bg-[#F5F2E9] border-t border-[#806B50]/30 px-4 py-2.5 flex items-center justify-between z-30">
               <button
@@ -954,7 +926,10 @@ function BarzokAppContent() {
                 <input
                   type="text"
                   value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
+                  onChange={(e) => {
+                    setSearchQuery(e.target.value);
+                    if (e.target.value.trim()) setResultsOpen(true);
+                  }}
                   placeholder={lang === 'fa' ? 'جستجو در نقشه...' : 'Search...'}
                   className="w-full px-3 py-2 rounded-lg bg-white border border-[#806B50]/30 text-xs"
                 />
@@ -970,12 +945,13 @@ function BarzokAppContent() {
                         <input
                           type="checkbox"
                           checked={checked}
-                          onChange={() =>
+                          onChange={() => {
+                            setResultsOpen(true);
                             setEnabledLayerIds((prev) => ({
                               ...prev,
                               [layer.id]: !prev[layer.id],
-                            }))
-                          }
+                            }));
+                          }}
                           className="accent-[#254B36]"
                         />
                         <span className="truncate">
@@ -989,29 +965,12 @@ function BarzokAppContent() {
             )}
           </div>
 
-          {/* Location Detail Panel (Right Drawer on Desktop / Full Sheet on Mobile) */}
-          {selectedPlace && (
-            <LocationDetailPanel
-              lang={lang}
-              place={selectedPlace}
-              layers={bundle.layers}
-              allPlaces={bundle.places}
-              people={bundle.people}
-              stories={bundle.stories}
-              events={bundle.events}
-              placePeople={bundle.placePeople}
-              placeStories={bundle.placeStories}
-              onClose={() => handleSelectPlace(null)}
-              onSelectPlace={(p) => handleSelectPlace(p)}
-              onSelectStory={(st) => setSelectedStoryModal(st)}
-            />
-          )}
         </main>
       )}
 
       {/* SECTION 2: STORIES & ORAL HISTORIES ARCHIVE */}
       {activeSection === 'stories' && (
-        <main className="flex-1 max-w-5xl w-full mx-auto px-6 py-10 space-y-8">
+        <main className="md:hidden flex-1 overflow-y-auto max-w-5xl w-full mx-auto px-6 py-10 space-y-8">
           <div className="border-b border-[#806B50]/25 pb-5 space-y-2">
             <div className="text-xs tracking-widest uppercase text-[#806B50]">
               {lang === 'fa' ? 'تاریخ شفاهی و روایت‌های برزک' : 'ORAL HISTORIES & ARCHIVAL NARRATIVES'}
@@ -1094,7 +1053,7 @@ function BarzokAppContent() {
 
       {/* SECTION 3: PEOPLE & LOCAL OCCUPATIONS */}
       {activeSection === 'people' && (
-        <main className="flex-1 max-w-5xl w-full mx-auto px-6 py-10 space-y-8">
+        <main className="md:hidden flex-1 overflow-y-auto max-w-5xl w-full mx-auto px-6 py-10 space-y-8">
           <div className="border-b border-[#806B50]/25 pb-5 space-y-2">
             <div className="text-xs tracking-widest uppercase text-[#806B50]">
               {lang === 'fa' ? 'مردم‌نگاری مشاغل و پیشه‌وران' : 'LOCAL PEOPLE & TRADITIONAL CRAFTS'}
@@ -1148,98 +1107,6 @@ function BarzokAppContent() {
         </main>
       )}
 
-      {/* SECTION 4: ABOUT PROJECT, WORDPRESS EMBEDDING & ARCHITECTURE */}
-      {activeSection === 'about' && (
-        <main className="flex-1 max-w-4xl w-full mx-auto px-6 py-10 space-y-10">
-          <section className="space-y-4 border-b border-[#806B50]/25 pb-8">
-            <div className="text-xs tracking-widest uppercase text-[#806B50]">
-              {lang === 'fa'
-                ? 'درباره سامانه مردمنگار برزک'
-                : 'DIGITAL ETHNOGRAPHY & CULTURAL HERITAGE PLATFORM'}
-            </div>
-            <h1 className="text-3xl font-bold text-[#1C1917]">
-              {lang === 'fa'
-                ? 'مردمنگار برزک: نقشه زنده حافظه، فرهنگ و زندگی مردم برزک'
-                : 'Barzok People Map: Living Cultural & Ethnographic Atlas'}
-            </h1>
-            <p className="text-sm text-[#292524] leading-loose max-w-prose">
-              {lang === 'fa'
-                ? '«مردمنگار برزک» یک پلتفرم دیجیتال مردم‌نگاری و نقشه‌برداری میراث فرهنگی برای شهر تاریخی برزک (در شهرستان کاشان، استان اصفهان) است. هدف این سامانه حفاظت از میراث ملموس و ناملموس برزک، ثبت روایت‌های شفاهی، معرفی مشاغل سنتی، کمک به گردشگران فرهنگی برای کشف آگاهانه برزک و جلب مشارکت مستقیم جامعه محلی در مستندسازی تاریخ و زندگی روزمره است.'
-                : 'Barzok People Map is a digital ethnographic and cultural heritage mapping platform for Barzok, a historic mountain oasis town near Kashan, Isfahan, Iran. It preserves local architecture, oral histories, occupations, and traditions while enabling community participation.'}
-            </p>
-          </section>
-
-          {/* WordPress & Elementor Iframe Embedding Guide */}
-          <section className="bg-white p-6 rounded-xl border border-[#806B50]/25 space-y-4">
-            <div className="flex items-center justify-between flex-wrap gap-2">
-              <h2 className="text-lg font-bold text-[#254B36] flex items-center gap-2">
-                <Code2 className="w-5 h-5" />
-                <span>
-                  {lang === 'fa'
-                    ? 'راهنمای جاسازی در وردپرس و المنتور (WordPress / Elementor Embed Mode)'
-                    : 'WordPress & Elementor Iframe Embedding Guide'}
-                </span>
-              </h2>
-              <a
-                href="?embed=1"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="text-xs font-semibold text-[#254B36] underline"
-              >
-                {lang === 'fa' ? 'مشاهده زنده نمای /embed ↗' : 'Open /embed Live View ↗'}
-              </a>
-            </div>
-
-            <p className="text-xs text-[#57534E] leading-relaxed">
-              {lang === 'fa'
-                ? 'برای قرار دادن نقشه تعاملی برزک در هر برگه وردپرس یا صفحه‌ساز المنتور (Elementor)، یک ویجت HTML اضافه کرده و کد زیر را در آن قرار دهید. برای نسخه‌ی انگلیسی به انتهای آدرس «&lang=en» اضافه کنید. پس از انتشار روی میزبان نهایی، اطمینان حاصل کنید که میزبان سرآیند frame-ancestors را مسدود نمی‌کند (راهنما در README).'
-                : 'Add an HTML widget in WordPress / Elementor and paste the snippet below. Append "&lang=en" to the URL for the English UI. The embed mode hides the site header/footer and fills 100% of the iframe. After deploying, make sure your host does not block framing (see README).'}
-            </p>
-
-            <div className="relative">
-              <pre
-                dir="ltr"
-                className="p-4 rounded-lg bg-[#1C1917] text-[#F5F2E9] text-xs font-mono-num overflow-x-auto"
-              >
-                {iframeSnippet}
-              </pre>
-              <button
-                type="button"
-                onClick={() => {
-                  navigator.clipboard.writeText(iframeSnippet);
-                  setCopiedEmbed(true);
-                  setTimeout(() => setCopiedEmbed(false), 2000);
-                }}
-                className="absolute top-2.5 right-2.5 px-3 py-1 rounded bg-[#D6A83F] text-[#1C1917] text-xs font-semibold flex items-center gap-1"
-              >
-                {copiedEmbed ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                <span>{copiedEmbed ? 'Copied' : 'Copy Iframe'}</span>
-              </button>
-            </div>
-          </section>
-
-          {/* Security, RLS & Production API Key Documentation (Section 6 & 10) */}
-          <section className="bg-white p-6 rounded-xl border border-[#806B50]/25 space-y-4">
-            <h2 className="text-base font-bold text-[#1C1917]">
-              {lang === 'fa'
-                ? 'حالت نمونه‌ی اولیه: بدون کلید API، بدون هزینه و بدون سرور'
-                : 'Prototype Mode: No API Keys, No Billing, No Server'}
-            </h2>
-            <ul className="space-y-2 text-xs text-[#57534E] leading-relaxed list-disc ps-5">
-              <li>
-                <strong>نقشه:</strong> Leaflet با تایل‌های OpenStreetMap (و لایه‌ی توپوگرافی OpenTopoMap). نیازی به کلید یا حساب پرداخت نیست؛ درج منبع نقشه در گوشه‌ی نقشه الزامی است و باید حفظ شود.
-              </li>
-              <li>
-                <strong>داده‌ها:</strong> فایل‌های JSON محلی در <code className="font-mono-num">src/data/seed</code> به‌عنوان داده‌ی اولیه، و ذخیره‌ی تغییرات در <code className="font-mono-num">localStorage</code> مرورگر. ویرایش‌ها فقط در همین مرورگر دیده می‌شوند و بین بازدیدکنندگان به اشتراک گذاشته نمی‌شوند.
-              </li>
-              <li>
-                <strong>ورود مدیر:</strong> ورود نمایشی بدون احراز هویت واقعی است. پیش از انتشار عمومی با داده‌ی واقعی، باید پایگاه داده و احراز هویت (مثلاً Supabase) جایگزین شود؛ لایه‌ی داده (<code className="font-mono-num">src/data/api.ts</code>) و نقشه (<code className="font-mono-num">BarzokMapCanvas</code>) برای همین جایگزینی ماژولار نوشته شده‌اند.
-              </li>
-            </ul>
-          </section>
-        </main>
-      )}
-
       {/* Story Reader Modal */}
       {selectedStoryModal && (
         <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
@@ -1269,6 +1136,7 @@ function BarzokAppContent() {
               <p className="text-sm text-[#1C1917] leading-loose whitespace-pre-line">
                 {selectedStoryModal.contentFa}
               </p>
+              <ReferenceList lang={lang} refs={parseRefs(selectedStoryModal.referenceLinks)} />
             </div>
           </div>
         </div>
@@ -1290,26 +1158,7 @@ function BarzokAppContent() {
       )}
 
       {/* Minimal Editorial Footer (Hidden in Map workspace on mobile to preserve full screen map) */}
-      <footer className="px-6 py-3 bg-[#EBE6DF] border-t border-[#806B50]/20 text-xs text-[#57534E] flex items-center justify-between gap-4 flex-wrap">
-        <span>
-          {lang === 'fa'
-            ? 'مردمنگار برزک — سامانه دیجیتال میراث فرهنگی و مردم‌نگاری برزک کاشان'
-            : 'Barzok People Map — Digital Ethnographic & Cultural Heritage Platform'}
-        </span>
-        <div className="flex items-center gap-4">
-          <a href="?embed=1" target="_blank" rel="noopener noreferrer" className="hover:text-[#254B36]">
-            {lang === 'fa' ? 'نمای جاسازی (embed)' : 'Embed View (embed)'}
-          </a>
-          <span>·</span>
-          <button
-            type="button"
-            onClick={() => navigateToSection('admin')}
-            className="hover:text-[#254B36]"
-          >
-            {lang === 'fa' ? 'پنل مدیریت (/admin)' : 'Admin CMS (/admin)'}
-          </button>
-        </div>
-      </footer>
+
     </div>
   );
 }

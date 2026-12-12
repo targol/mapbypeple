@@ -1,3 +1,4 @@
+import { PlaceMediaManager } from './PlaceMediaManager';
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   AlertCircle,
@@ -29,8 +30,24 @@ import {
   PlaceRecord,
   PublicMapBundle,
 } from '../types';
+import type { AudioItem, PhotoItem, ReferenceItem, VideoItem } from '../types';
+import { PLACE_STATUS_OPTIONS } from '../types';
 import { AVAILABLE_LAYER_ICONS, LayerIcon } from './LayerIcon';
 import { BarzokMapCanvas } from './BarzokMapCanvas';
+import { PublishBar } from './PublishBar';
+import { useHostAuth } from '../utils/hostAuth';
+import { ReferencesEditor, VideoListEditor, WpMediaListEditor } from './MediaListEditor';
+import { ShapeEditor, ShapeKind, LatLng, centroidOf } from './ShapeEditor';
+import { NEIGHBOURHOOD_LAYER_ID } from '../utils/neighbourhood';
+
+const parseArr = <T,>(v: unknown): T[] => {
+  try {
+    const x = typeof v === 'string' ? JSON.parse(v) : v;
+    return Array.isArray(x) ? (x as T[]) : [];
+  } catch {
+    return [];
+  }
+};
 
 interface AdminDashboardProps {
   lang: Language;
@@ -47,6 +64,7 @@ type AdminTab =
   | 'events'
   | 'routes'
   | 'media'
+  | 'wpmedia'
   | 'moderation'
   | 'embed';
 
@@ -63,6 +81,11 @@ export function AdminDashboard({
     logout,
     authError,
   } = useAuth();
+  const hostAuth = useHostAuth();
+  useEffect(() => {
+    if (hostAuth?.mode === 'wordpress' && hostAuth.canEdit && !user) enterPreviewAdmin();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hostAuth, user]);
   const [activeTab, setActiveTab] = useState<AdminTab>('layers');
   const [adminData, setAdminData] = useState<AdminBundle | null>(null);
   const [loading, setLoading] = useState(false);
@@ -95,16 +118,27 @@ export function AdminDashboard({
   const [placeFullDescFa, setPlaceFullDescFa] = useState('');
   const [placeHistoricalInfoFa, setPlaceHistoricalInfoFa] = useState('');
   const [placeCurrentStatusFa, setPlaceCurrentStatusFa] = useState('');
-  const [placePhotoUrl, setPlacePhotoUrl] = useState('');
-  const [placePhotoCaption, setPlacePhotoCaption] = useState('');
-  const [placeAudioUrl, setPlaceAudioUrl] = useState('');
-  const [placeVideoUrl, setPlaceVideoUrl] = useState('');
-  const [placeSourceRef, setPlaceSourceRef] = useState('');
+  const [placePhotos, setPlacePhotos] = useState<PhotoItem[]>([]);
+  const [placeAudios, setPlaceAudios] = useState<AudioItem[]>([]);
+  const [placeVideos, setPlaceVideos] = useState<VideoItem[]>([]);
+  const [placeRefs, setPlaceRefs] = useState<ReferenceItem[]>([]);
   const [placeDocDate, setPlaceDocDate] = useState('۱۴۰۵');
   const [placePubStatus, setPlacePubStatus] = useState<'published' | 'draft'>('published');
   const [placeVerStatus, setPlaceVerStatus] = useState<'verified' | 'community' | 'demo'>('verified');
   const [placeSelectedPeople, setPlaceSelectedPeople] = useState<string[]>([]);
   const [placeSelectedStories, setPlaceSelectedStories] = useState<string[]>([]);
+  const [placeSelectedEvents, setPlaceSelectedEvents] = useState<string[]>([]);
+  const [placeHoodId, setPlaceHoodId] = useState('');
+  const [placeShape, setPlaceShape] = useState<ShapeKind>('point');
+  const [placeGeo, setPlaceGeo] = useState<LatLng[]>([]);
+  const [placeShapeColor, setPlaceShapeColor] = useState('');
+  const wpBase = (() => {
+    try {
+      return window.localStorage.getItem('barzok:wpBase') || window.location.origin;
+    } catch {
+      return window.location.origin;
+    }
+  })();
 
   // People Form State
   const [editingPersonId, setEditingPersonId] = useState<string | null>(null);
@@ -119,6 +153,7 @@ export function AdminDashboard({
   const [storySummaryFa, setStorySummaryFa] = useState('');
   const [storyContentFa, setStoryContentFa] = useState('');
   const [storyNarrator, setStoryNarrator] = useState('');
+  const [storyRefs, setStoryRefs] = useState<ReferenceItem[]>([]);
 
   // Event Form State
   const [editingEventId, setEditingEventId] = useState<string | null>(null);
@@ -126,6 +161,7 @@ export function AdminDashboard({
   const [eventSeasonFa, setEventSeasonFa] = useState('');
   const [eventDescFa, setEventDescFa] = useState('');
   const [eventPlaceId, setEventPlaceId] = useState('');
+  const [eventRefs, setEventRefs] = useState<ReferenceItem[]>([]);
 
   // Route Form State
   const [editingRouteId, setEditingRouteId] = useState<string | null>(null);
@@ -143,6 +179,93 @@ export function AdminDashboard({
   const [mediaUrl, setMediaUrl] = useState('');
   const [mediaType, setMediaType] = useState('recent_photo');
   const [mediaCaptionFa, setMediaCaptionFa] = useState('');
+
+  // "Add new" must always work, even right after editing something: these clear a whole form.
+  const resetLayerForm = () => {
+    setEditingLayerId(null);
+    setLayerNameFa('');
+    setLayerNameEn('');
+    setLayerDescFa('');
+    setLayerIcon('landmark');
+    setLayerColor('#254B36');
+    setLayerActive(true);
+  };
+  const resetPlaceForm = () => {
+    setEditingPlaceId(null);
+    setPlaceNameFa('');
+    setPlaceNameEn('');
+    setPlaceLayerId(publicBundle.layers[0]?.id || '');
+    setPlaceLat(BARZOK_CENTER.lat);
+    setPlaceLng(BARZOK_CENTER.lng);
+    setPlaceShortIntroFa('');
+    setPlaceFullDescFa('');
+    setPlaceHistoricalInfoFa('');
+    setPlaceCurrentStatusFa('');
+    setPlacePhotos([]);
+    setPlaceAudios([]);
+    setPlaceVideos([]);
+    setPlaceRefs([]);
+    setPlacePubStatus('published');
+    setPlaceVerStatus('verified');
+    setPlaceSelectedPeople([]);
+    setPlaceSelectedStories([]);
+    setPlaceSelectedEvents([]);
+    setPlaceHoodId('');
+    setPlaceShape('point');
+    setPlaceGeo([]);
+    setPlaceShapeColor('');
+  };
+  const resetPersonForm = () => {
+    setEditingPersonId(null);
+    setPersonNameFa('');
+    setPersonOccupationFa('');
+    setPersonBioFa('');
+    setPersonEra('');
+  };
+  const resetStoryForm = () => {
+    setEditingStoryId(null);
+    setStoryTitleFa('');
+    setStorySummaryFa('');
+    setStoryContentFa('');
+    setStoryNarrator('');
+    setStoryRefs([]);
+  };
+  const resetEventForm = () => {
+    setEditingEventId(null);
+    setEventTitleFa('');
+    setEventSeasonFa('');
+    setEventDescFa('');
+    setEventPlaceId('');
+    setEventRefs([]);
+  };
+  const resetRouteForm = () => {
+    setEditingRouteId(null);
+    setRouteTitleFa('');
+    setRouteDescFa('');
+    setRouteDuration(60);
+    setRouteDistance(1.5);
+    setRouteDifficulty('easy');
+    setRouteColor('#D6A83F');
+    setRouteStopPlaceIds([]);
+  };
+  const resetMediaForm = () => {
+    setEditingMediaId(null);
+    setMediaTitleFa('');
+    setMediaUrl('');
+    setMediaCaptionFa('');
+  };
+  const addNewButton = (label: string, reset: () => void) => (
+    <button
+      type="button"
+      onClick={() => {
+        reset();
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      }}
+      className="px-3 py-1.5 rounded-lg bg-[#254B36] text-[#F5F2E9] text-xs font-semibold hover:bg-[#1d3b2a] whitespace-nowrap"
+    >
+      ＋ {label}
+    </button>
+  );
 
   const fetchAdminData = useCallback(async () => {
     if (!user) return;
@@ -287,37 +410,51 @@ export function AdminDashboard({
     e.preventDefault();
     setStatusMessage(null);
     try {
-      const recentPhotos = placePhotoUrl
-        ? [{ url: placePhotoUrl, captionFa: placePhotoCaption || placeNameFa, year: placeDocDate }]
-        : [];
-      const audioRecordings = placeAudioUrl
-        ? [{ url: placeAudioUrl, titleFa: `روایت صوتی ${placeNameFa}` }]
-        : [];
-      const videoLinks = placeVideoUrl
-        ? [{ url: placeVideoUrl, titleFa: `ویدیوی ${placeNameFa}` }]
-        : [];
-
+      const minPts = placeShape === 'polygon' ? 3 : 2;
+      if (placeShape !== 'point' && placeGeo.length < minPts) {
+        setStatusMessage({
+          type: 'error',
+          text: placeShape === 'polygon' ? 'برای محدوده حداقل ۳ نقطه روی نقشه بزنید.' : 'برای مسیر حداقل ۲ نقطه روی نقشه بزنید.',
+        });
+        return;
+      }
+      const shapeColor = placeShapeColor || publicBundle.layers.find((l) => l.id === placeLayerId)?.color || '#254B36';
+      const centre = placeShape === 'point' ? null : centroidOf(placeShape, placeGeo);
+      const geometry =
+        placeShape === 'point'
+          ? null
+          : {
+              type: placeShape === 'polygon' ? ('Polygon' as const) : ('LineString' as const),
+              coordinates: placeGeo,
+              color: shapeColor,
+              ...(placeShape === 'polygon' ? { fillOpacity: 0.25 } : {}),
+            };
+      const cleanRefs = placeRefs.filter((r) => r.title.trim() || (r.url || '').trim()).map((r) => ({ ...r, title: r.title.trim(), url: (r.url || '').trim() }));
       const payload = {
         layerId: placeLayerId || null,
         nameFa: placeNameFa,
         nameEn: placeNameEn || null,
-        category: placeCategory,
+        // the thematic category is simply the layer's name (one concept, not two)
+        category: publicBundle.layers.find((l) => l.id === placeLayerId)?.nameFa ?? placeCategory,
         shortIntroFa: placeShortIntroFa || placeNameFa,
         fullDescriptionFa: placeFullDescFa || placeShortIntroFa || placeNameFa,
-        latitude: Number(placeLat),
-        longitude: Number(placeLng),
+        latitude: centre ? centre[0] : Number(placeLat),
+        longitude: centre ? centre[1] : Number(placeLng),
+        geometry,
+        neighbourhoodId: placeHoodId || null,
         historicalInfoFa: placeHistoricalInfoFa || null,
         currentStatusFa: placeCurrentStatusFa || null,
-        recentPhotos: placePhotoUrl ? recentPhotos : undefined,
-        audioRecordings: placeAudioUrl ? audioRecordings : undefined,
-        videoLinks: placeVideoUrl ? videoLinks : undefined,
-        sourceReference: placeSourceRef || null,
+        recentPhotos: placePhotos,
+        audioRecordings: placeAudios,
+        videoLinks: placeVideos,
+        referenceLinks: cleanRefs,
         documentationDate: placeDocDate || null,
         publicationStatus: placePubStatus,
         verificationStatus: placeVerStatus,
         isDemo: placeVerStatus === 'demo',
         personIds: placeSelectedPeople,
         storyIds: placeSelectedStories,
+        eventIds: placeSelectedEvents,
       };
 
       if (editingPlaceId) {
@@ -334,19 +471,7 @@ export function AdminDashboard({
         setStatusMessage({ type: 'success', text: 'مکان جدید روی نقشه برزک ثبت شد.' });
       }
 
-      setEditingPlaceId(null);
-      setPlaceNameFa('');
-      setPlaceNameEn('');
-      setPlaceShortIntroFa('');
-      setPlaceFullDescFa('');
-      setPlaceHistoricalInfoFa('');
-      setPlaceCurrentStatusFa('');
-      setPlacePhotoUrl('');
-      setPlacePhotoCaption('');
-      setPlaceAudioUrl('');
-      setPlaceVideoUrl('');
-      setPlaceSelectedPeople([]);
-      setPlaceSelectedStories([]);
+      resetPlaceForm();
       await fetchAdminData();
       await onRefreshPublic();
     } catch (err: any) {
@@ -366,50 +491,31 @@ export function AdminDashboard({
     setPlaceFullDescFa(p.fullDescriptionFa);
     setPlaceHistoricalInfoFa(p.historicalInfoFa || '');
     setPlaceCurrentStatusFa(p.currentStatusFa || '');
-    setPlaceSourceRef(p.sourceReference || '');
     setPlaceDocDate(p.documentationDate || '');
     setPlacePubStatus(p.publicationStatus === 'draft' ? 'draft' : 'published');
     setPlaceVerStatus(p.verificationStatus);
-
-    // Populate media fields if present on the place record
-    try {
-      const recentArr =
-        typeof p.recentPhotos === 'string' ? JSON.parse(p.recentPhotos) : p.recentPhotos || [];
-      const histArr =
-        typeof p.historicalPhotos === 'string'
-          ? JSON.parse(p.historicalPhotos)
-          : p.historicalPhotos || [];
-      const firstPhoto = recentArr[0] || histArr[0];
-      setPlacePhotoUrl(firstPhoto?.url || '');
-      setPlacePhotoCaption(firstPhoto?.captionFa || '');
-    } catch {
-      setPlacePhotoUrl('');
-      setPlacePhotoCaption('');
+    setPlaceHoodId(p.neighbourhoodId || '');
+    if (p.geometry && p.geometry.coordinates?.length) {
+      setPlaceShape(p.geometry.type === 'Polygon' ? 'polygon' : 'line');
+      setPlaceGeo(p.geometry.coordinates as LatLng[]);
+      setPlaceShapeColor(p.geometry.color || '');
+    } else {
+      setPlaceShape('point');
+      setPlaceGeo([]);
+      setPlaceShapeColor('');
     }
 
-    try {
-      const audioArr =
-        typeof p.audioRecordings === 'string'
-          ? JSON.parse(p.audioRecordings)
-          : p.audioRecordings || [];
-      setPlaceAudioUrl(audioArr[0]?.url || '');
-    } catch {
-      setPlaceAudioUrl('');
-    }
-
-    try {
-      const videoArr =
-        typeof p.videoLinks === 'string' ? JSON.parse(p.videoLinks) : p.videoLinks || [];
-      setPlaceVideoUrl(videoArr[0]?.url || '');
-    } catch {
-      setPlaceVideoUrl('');
-    }
+    setPlacePhotos(parseArr<PhotoItem>(p.recentPhotos));
+    setPlaceAudios(parseArr<AudioItem>(p.audioRecordings));
+    setPlaceVideos(parseArr<VideoItem>(p.videoLinks));
+    setPlaceRefs(parseArr<ReferenceItem>(p.referenceLinks));
 
     // Populate linked people & stories
     const allPP = adminData?.placePeople || publicBundle.placePeople || [];
     const allPS = adminData?.placeStories || publicBundle.placeStories || [];
     setPlaceSelectedPeople(allPP.filter((rel) => rel.placeId === p.id).map((rel) => rel.personId));
     setPlaceSelectedStories(allPS.filter((rel) => rel.placeId === p.id).map((rel) => rel.storyId));
+    setPlaceSelectedEvents((adminData?.events || publicBundle.events || []).filter((ev) => ev.placeId === p.id).map((ev) => ev.id));
 
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
@@ -498,7 +604,37 @@ export function AdminDashboard({
       </header>
 
       {/* Authentication Gate */}
-      {!user ? (
+      {!user && hostAuth?.mode === 'wordpress' ? (
+        <div className="flex-1 flex items-center justify-center p-6">
+          <div className="w-full max-w-md bg-white border border-[#806B50]/25 rounded-xl p-8 shadow-sm text-center space-y-4" data-testid="wp-gate">
+            <div className="w-12 h-12 rounded-full bg-[#254B36]/10 text-[#254B36] flex items-center justify-center mx-auto">
+              <ShieldAlert className="w-6 h-6" />
+            </div>
+            <h1 className="text-lg font-bold text-[#1C1917]">ویرایش نقشه فقط برای مدیران سایت است</h1>
+            <p className="text-xs text-[#57534E] leading-relaxed">
+              {hostAuth.loggedIn
+                ? 'حساب وردپرس شما اجازهٔ ویرایش ندارد. با مدیر سایت صحبت کنید.'
+                : 'ابتدا با حساب وردپرس خود وارد سایت شوید، سپس همین صفحه را دوباره باز کنید.'}
+            </p>
+            {hostAuth.error && <p className="text-[11px] text-red-700">{hostAuth.error}</p>}
+            {!hostAuth.loggedIn && hostAuth.loginUrl && (
+              <a
+                href={`${hostAuth.loginUrl}${hostAuth.loginUrl.includes('?') ? '&' : '?'}redirect_to=${encodeURIComponent(window.location.href)}`}
+                className="inline-block px-5 py-2.5 rounded-lg bg-[#254B36] text-[#F5F2E9] text-sm font-medium"
+              >
+                ورود به وردپرس
+              </a>
+            )}
+            <div>
+              <button type="button" onClick={onExitAdmin} className="text-xs text-[#806B50] underline">
+                بازگشت به نقشه
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : !user && hostAuth === undefined ? (
+        <div className="flex-1 flex items-center justify-center text-xs text-[#806B50]">در حال بررسی ورود…</div>
+      ) : !user ? (
         <div className="flex-1 flex items-center justify-center p-6">
           <div className="w-full max-w-md bg-white border border-[#806B50]/25 rounded-xl p-8 shadow-sm text-center space-y-5">
             <div className="w-12 h-12 rounded-full bg-[#254B36]/10 text-[#254B36] flex items-center justify-center mx-auto">
@@ -556,6 +692,7 @@ export function AdminDashboard({
       ) : (
         /* Authenticated CMS Workspace */
         <div className="flex-1 max-w-[1400px] w-full mx-auto px-6 py-6 space-y-6">
+          {DATA_SOURCE === 'local' && <PublishBar />}
           {/* Navigation Tabs */}
           <div className="flex items-center gap-1.5 overflow-x-auto pb-2 border-b border-[#806B50]/20">
             {[
@@ -565,6 +702,7 @@ export function AdminDashboard({
               { id: 'stories', labelFa: 'داستان‌ها و خاطرات', labelEn: 'Stories', icon: BookOpen },
               { id: 'events', labelFa: 'رویدادها و آیین‌ها', labelEn: 'Events', icon: Calendar },
               { id: 'routes', labelFa: 'مسیرهای پیاده‌روی', labelEn: 'Routes', icon: RouteIcon },
+              { id: 'wpmedia', labelFa: 'رسانه‌ی مکان‌ها (وردپرس)', labelEn: 'Place media (WordPress)', icon: ImageIcon },
               { id: 'media', labelFa: 'رسانه و عکس‌ها', labelEn: 'Media', icon: ImageIcon },
               {
                 id: 'moderation',
@@ -744,20 +882,7 @@ export function AdminDashboard({
                         : 'Create Layer'}
                     </span>
                   </button>
-                  {editingLayerId && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setEditingLayerId(null);
-                        setLayerNameFa('');
-                        setLayerNameEn('');
-                        setLayerDescFa('');
-                      }}
-                      className="px-3 py-2 rounded-lg bg-[#EBE6DF] text-xs"
-                    >
-                      {lang === 'fa' ? 'انصراف' : 'Cancel'}
-                    </button>
-                  )}
+                  {addNewButton('افزودن لایه‌ی جدید', resetLayerForm)}
                 </div>
               </form>
 
@@ -886,37 +1011,6 @@ export function AdminDashboard({
                       : 'Add New Location to Barzok Map'}
                   </h2>
 
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setPlaceNameFa('آسیاب آبی تاریخی محله مصلی');
-                      setPlaceNameEn('Historic Watermill of Mosalla Neighborhood');
-                      if (activeLayers[0]) {
-                        setPlaceLayerId(activeLayers[0].id);
-                        setPlaceCategory(activeLayers[0].nameFa);
-                      }
-                      setPlaceLat(33.7932);
-                      setPlaceLng(51.2284);
-                      setPlaceShortIntroFa(
-                        'یکی از آسیاب‌های آبی قدیمی برزک در مسیر جریان آب قنات و جویبار کوهستانی.'
-                      );
-                      setPlaceFullDescFa(
-                        'این آسیاب آبی در گذشته برای آرد کردن گندم و غلات اهالی برزک با نیروی آب قنات کاربرد داشته و بخشی از میراث مهندسی آب و معماری بومی شهر برزک به شمار می‌رود.'
-                      );
-                      setPlaceHistoricalInfoFa('دوره قاجار — بازسازی‌شده در دهه‌های اخیر');
-                      setPlaceCurrentStatusFa('پابرجا و قابل بازدید در مسیر پیاده‌روی محله');
-                      setPlacePhotoUrl(
-                        '/src/assets/images/barzok_historic_architecture_1794421049133.jpg'
-                      );
-                      setPlacePhotoCaption('نمای بافت تاریخی و مسیر آسیاب');
-                      setPlaceSourceRef('پژوهش میدانی مردمنگار برزک');
-                    }}
-                    className="px-3 py-1.5 rounded-lg bg-[#D6A83F]/25 hover:bg-[#D6A83F]/40 text-[#1C1917] text-xs font-semibold transition-colors"
-                  >
-                    {lang === 'fa'
-                      ? '✨ پر کردن خودکار با یک نمونه آماده (جهت تست سریع)'
-                      : '✨ Auto-fill Sample Location'}
-                  </button>
                 </div>
 
                 {/* Inline Helper Box answering "این مقادیر رو از کجا بیارم؟" */}
@@ -986,101 +1080,82 @@ export function AdminDashboard({
                       ))}
                     </select>
                   </div>
-                  <div>
-                    <label className="block text-xs font-semibold mb-1">
-                      {lang === 'fa' ? 'دسته‌بندی موضوعی (اختیاری)' : 'Category'}
-                    </label>
-                    <input
-                      type="text"
-                      value={placeCategory}
-                      onChange={(e) => setPlaceCategory(e.target.value)}
-                      className="w-full px-3 py-2 rounded-lg border border-[#806B50]/30 text-sm"
-                    />
-                  </div>
                 </div>
 
-                {/* Click-on-Map & Preset Coordinate Picker */}
+                {/* Shape: point / line / area */}
                 <div className="p-3.5 rounded-lg bg-[#EBE6DF]/60 border border-[#806B50]/20 space-y-2.5">
-                  <div className="text-xs font-semibold text-[#254B36]">
-                    {lang === 'fa'
-                      ? 'مختصات جغرافیایی (روش ۱: کلیک روی نقشه روبه‌رو | روش ۲: انتخاب محله آماده | روش ۳: کپی از گوگل مپس)'
-                      : 'Coordinates (Click map, pick a preset, or paste from Google Maps)'}
-                  </div>
-
-                  {/* Preset Neighborhood Buttons */}
-                  <div className="flex items-center gap-1.5 flex-wrap">
-                    {[
-                      { label: 'مرکز بافت تاریخی', lat: 33.7925, lng: 51.2292 },
-                      { label: 'محله باغستان و جویبار', lat: 33.7898, lng: 51.2335 },
-                      { label: 'محله کارگاه‌های گلاب‌گیری', lat: 33.7941, lng: 51.2318 },
-                      { label: 'محله نساجی سنتی', lat: 33.7912, lng: 51.2271 },
-                    ].map((preset) => (
+                  <div className="text-xs font-semibold text-[#254B36]">نوع و موقعیت روی نقشه</div>
+                  <div className="flex gap-1.5 flex-wrap" role="radiogroup" aria-label="نوع شکل">
+                    {([
+                      ['point', '📍 نقطه'],
+                      ['line', '〰️ مسیر / خط (قنات، کوچه)'],
+                      ['polygon', '⬠ محدوده (محله، باغ)'],
+                    ] as [ShapeKind, string][]).map(([k, label]) => (
                       <button
-                        key={preset.label}
+                        key={k}
                         type="button"
-                        onClick={() => {
-                          setPlaceLat(preset.lat);
-                          setPlaceLng(preset.lng);
-                        }}
-                        className="px-2.5 py-1 rounded bg-white hover:bg-[#254B36] hover:text-white border border-[#806B50]/30 text-[11px] transition-colors"
+                        role="radio"
+                        aria-checked={placeShape === k}
+                        onClick={() => setPlaceShape(k)}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-semibold border ${
+                          placeShape === k ? 'bg-[#254B36] text-[#F5F2E9] border-[#254B36]' : 'bg-white border-[#806B50]/30'
+                        }`}
                       >
-                        📍 {preset.label}
+                        {label}
                       </button>
                     ))}
                   </div>
-
-                  {/* Paste Directly from Google Maps Right-Click */}
-                  <div>
-                    <input
-                      type="text"
-                      value={googleMapsCoordsPaste}
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        setGoogleMapsCoordsPaste(val);
-                        const normalized = val
-                          .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
-                          .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)));
-                        const parts = normalized.split(/[,،\s]+/).filter(Boolean);
-                        if (parts.length >= 2) {
-                          const pLat = parseFloat(parts[0]);
-                          const pLng = parseFloat(parts[1]);
-                          if (!Number.isNaN(pLat) && !Number.isNaN(pLng)) {
-                            setPlaceLat(pLat);
-                            setPlaceLng(pLng);
-                          }
-                        }
-                      }}
-                      placeholder="جایگذاری مستقیم از گوگل مپس (مثلاً: 33.7925, 51.2292)"
-                      className="w-full px-3 py-1.5 rounded bg-white border border-[#806B50]/30 text-xs font-mono-num"
-                    />
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-[11px] text-[#57534E] mb-1">
-                        عرض جغرافیایی (Latitude)
-                      </label>
-                      <input
-                        type="number"
-                        step="any"
-                        value={placeLat}
-                        onChange={(e) => setPlaceLat(Number(e.target.value))}
-                        className="w-full px-3 py-1.5 rounded bg-white border border-[#806B50]/30 text-xs font-mono-num"
-                      />
+                  {placeShape === 'point' ? (
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-[11px] text-[#57534E] mb-1">عرض جغرافیایی (Latitude)</label>
+                        <input type="number" step="any" value={placeLat} onChange={(e) => setPlaceLat(Number(e.target.value))} className="w-full px-3 py-1.5 rounded bg-white border border-[#806B50]/30 text-xs font-mono-num" />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] text-[#57534E] mb-1">طول جغرافیایی (Longitude)</label>
+                        <input type="number" step="any" value={placeLng} onChange={(e) => setPlaceLng(Number(e.target.value))} className="w-full px-3 py-1.5 rounded bg-white border border-[#806B50]/30 text-xs font-mono-num" />
+                      </div>
                     </div>
-                    <div>
-                      <label className="block text-[11px] text-[#57534E] mb-1">
-                        طول جغرافیایی (Longitude)
+                  ) : (
+                    <>
+                      <label className="flex items-center gap-2 text-[11px] text-[#57534E]">
+                        رنگ
+                        <input
+                          type="color"
+                          value={placeShapeColor || publicBundle.layers.find((l) => l.id === placeLayerId)?.color || '#254B36'}
+                          onChange={(e) => setPlaceShapeColor(e.target.value)}
+                          className="w-8 h-6 p-0 border-0 bg-transparent"
+                        />
                       </label>
-                      <input
-                        type="number"
-                        step="any"
-                        value={placeLng}
-                        onChange={(e) => setPlaceLng(Number(e.target.value))}
-                        className="w-full px-3 py-1.5 rounded bg-white border border-[#806B50]/30 text-xs font-mono-num"
+                      <ShapeEditor
+                        kind={placeShape}
+                        points={placeGeo}
+                        onChange={setPlaceGeo}
+                        color={placeShapeColor || publicBundle.layers.find((l) => l.id === placeLayerId)?.color || '#254B36'}
+                        places={publicBundle.places}
+                        editingId={editingPlaceId}
+                        focus={[placeLat, placeLng]}
                       />
-                    </div>
-                  </div>
+                    </>
+                  )}
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold mb-1">محله</label>
+                  <select
+                    value={placeHoodId}
+                    onChange={(e) => setPlaceHoodId(e.target.value)}
+                    className="w-full px-3 py-2 rounded-lg border border-[#806B50]/30 text-sm bg-white"
+                  >
+                    <option value="">خودکار (از روی مرز محله‌ها)</option>
+                    {publicBundle.places
+                      .filter((x) => x.layerId === NEIGHBOURHOOD_LAYER_ID && x.id !== editingPlaceId)
+                      .map((h) => (
+                        <option key={h.id} value={h.id}>
+                          {h.nameFa}
+                        </option>
+                      ))}
+                  </select>
                 </div>
 
                 <div>
@@ -1126,125 +1201,28 @@ export function AdminDashboard({
                     <label className="block text-xs font-semibold mb-1">
                       {lang === 'fa' ? 'وضعیت کنونی (اختیاری)' : 'Current Status'}
                     </label>
-                    <input
-                      type="text"
-                      placeholder="مثلاً: فعال و دایر / نیازمند مرمت"
+                    <select
                       value={placeCurrentStatusFa}
                       onChange={(e) => setPlaceCurrentStatusFa(e.target.value)}
-                      className="w-full px-3 py-2 rounded-lg border border-[#806B50]/30 text-sm"
-                    />
+                      className="w-full px-3 py-2 rounded-lg border border-[#806B50]/30 text-sm bg-white"
+                    >
+                      <option value="">نامشخص</option>
+                      {PLACE_STATUS_OPTIONS.map((o) => (
+                        <option key={o} value={o}>
+                          {o}
+                        </option>
+                      ))}
+                      {placeCurrentStatusFa && !(PLACE_STATUS_OPTIONS as readonly string[]).includes(placeCurrentStatusFa) && (
+                        <option value={placeCurrentStatusFa}>{placeCurrentStatusFa}</option>
+                      )}
+                    </select>
                   </div>
                 </div>
 
-                {/* Image Picker: Upload from Computer OR Pick Built-in Gallery OR Paste URL */}
-                <div className="p-3.5 rounded-lg bg-[#EBE6DF]/50 border border-[#806B50]/20 space-y-2.5">
-                  <label className="block text-xs font-semibold text-[#1C1917]">
-                    {lang === 'fa'
-                      ? 'تصویر مکان (اختیاری — آپلود از دستگاه، انتخاب تصویر آماده یا وارد کردن لینک)'
-                      : 'Location Photograph (Optional — Upload file, pick preset, or enter URL)'}
-                  </label>
-
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <label className="px-3 py-1.5 rounded-lg bg-[#254B36] text-[#F5F2E9] text-xs font-medium cursor-pointer hover:bg-[#1d3b2a] transition-colors">
-                      <span>📁 آپلود عکس از کامپیوتر / موبایل</span>
-                      <input
-                        type="file"
-                        accept="image/*"
-                        className="hidden"
-                        onChange={(e) => {
-                          const file = e.target.files?.[0];
-                          if (!file) return;
-                          const reader = new FileReader();
-                          reader.onload = () => {
-                            if (typeof reader.result === 'string') {
-                              setPlacePhotoUrl(reader.result);
-                              if (!placePhotoCaption) {
-                                setPlacePhotoCaption(file.name.replace(/\.[^.]+$/, ''));
-                              }
-                            }
-                          };
-                          reader.readAsDataURL(file);
-                        }}
-                      />
-                    </label>
-
-                    {[
-                      {
-                        label: 'معماری پلکانی',
-                        url: '/src/assets/images/barzok_historic_architecture_1794421049133.jpg',
-                      },
-                      {
-                        label: 'گلاب‌گیری سنتی',
-                        url: '/src/assets/images/barzok_rosewater_tradition_1794421051440.jpg',
-                      },
-                      {
-                        label: 'کارگاه نساجی',
-                        url: '/src/assets/images/barzok_textile_weaving_1794421051123.jpg',
-                      },
-                      {
-                        label: 'کوچه‌باغ گردو',
-                        url: '/src/assets/images/barzok_walnut_gardens_1794421053291.jpg',
-                      },
-                    ].map((imgPreset) => (
-                      <button
-                        key={imgPreset.label}
-                        type="button"
-                        onClick={() => setPlacePhotoUrl(imgPreset.url)}
-                        className="px-2.5 py-1 rounded bg-white hover:bg-[#D6CEBE] border border-[#806B50]/30 text-[11px]"
-                      >
-                        🖼️ {imgPreset.label}
-                      </button>
-                    ))}
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
-                      <input
-                        type="text"
-                        value={placePhotoUrl}
-                        onChange={(e) => setPlacePhotoUrl(e.target.value)}
-                        placeholder="آدرس تصویر (یا از دکمه‌های بالا انتخاب کنید)"
-                        className="w-full px-3 py-1.5 rounded-lg bg-white border border-[#806B50]/30 text-xs font-mono-num"
-                      />
-                    </div>
-                    <div>
-                      <input
-                        type="text"
-                        value={placePhotoCaption}
-                        onChange={(e) => setPlacePhotoCaption(e.target.value)}
-                        placeholder="توضیح زیرنویس عکس (اختیاری)"
-                        className="w-full px-3 py-1.5 rounded-lg bg-white border border-[#806B50]/30 text-xs"
-                      />
-                    </div>
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs font-semibold mb-1">
-                      {lang === 'fa' ? 'پیوند فایل صوتی (اختیاری)' : 'Audio URL (Optional)'}
-                    </label>
-                    <input
-                      type="text"
-                      placeholder="https://... (در صورت وجود فایل صوتی)"
-                      value={placeAudioUrl}
-                      onChange={(e) => setPlaceAudioUrl(e.target.value)}
-                      className="w-full px-3 py-2 rounded-lg border border-[#806B50]/30 text-xs font-mono-num"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-semibold mb-1">
-                      {lang === 'fa' ? 'پیوند ویدیو (اختیاری)' : 'Video URL (Optional)'}
-                    </label>
-                    <input
-                      type="text"
-                      placeholder="https://... (لینک آپارات یا ویدیو در صورت وجود)"
-                      value={placeVideoUrl}
-                      onChange={(e) => setPlaceVideoUrl(e.target.value)}
-                      className="w-full px-3 py-2 rounded-lg border border-[#806B50]/30 text-xs font-mono-num"
-                    />
-                  </div>
-                </div>
+                <WpMediaListEditor kind="image" wpBase={wpBase} photos={placePhotos} onPhotos={setPlacePhotos} />
+                <WpMediaListEditor kind="audio" wpBase={wpBase} audios={placeAudios} onAudios={setPlaceAudios} />
+                <VideoListEditor videos={placeVideos} onChange={setPlaceVideos} />
+                <ReferencesEditor refs={placeRefs} onChange={setPlaceRefs} />
 
                 {/* Connect Location to People & Stories */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -1299,20 +1277,37 @@ export function AdminDashboard({
                       ))}
                     </div>
                   </div>
-                </div>
 
-                <div className="grid grid-cols-3 gap-3">
                   <div>
                     <label className="block text-xs font-semibold mb-1">
-                      {lang === 'fa' ? 'منبع / ارجاع' : 'Source'}
+                      {lang === 'fa' ? 'رویدادها و آیین‌های مرتبط با این مکان' : 'Connected Events'}
                     </label>
-                    <input
-                      type="text"
-                      value={placeSourceRef}
-                      onChange={(e) => setPlaceSourceRef(e.target.value)}
-                      className="w-full px-2.5 py-2 rounded-lg border border-[#806B50]/30 text-xs"
-                    />
+                    <div className="max-h-28 overflow-y-auto p-2 rounded border border-[#806B50]/30 space-y-1 bg-[#F5F2E9]/50">
+                      {(adminData?.events || publicBundle.events || []).length === 0 && (
+                        <div className="text-[11px] text-[#806B50]">اول در تب «رویدادها» یک رویداد بسازید.</div>
+                      )}
+                      {(adminData?.events || publicBundle.events || []).map((ev) => (
+                        <label key={ev.id} className="flex items-center gap-2 text-xs">
+                          <input
+                            type="checkbox"
+                            checked={placeSelectedEvents.includes(ev.id)}
+                            onChange={(e) =>
+                              setPlaceSelectedEvents((prev) =>
+                                e.target.checked ? [...prev, ev.id] : prev.filter((id) => id !== ev.id)
+                              )
+                            }
+                          />
+                          <span className="truncate">{ev.titleFa}</span>
+                          {ev.placeId && ev.placeId !== editingPlaceId && (
+                            <span className="text-[10px] text-[#806B50] shrink-0">(به مکان دیگری وصل است)</span>
+                          )}
+                        </label>
+                      ))}
+                    </div>
                   </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
                   <div>
                     <label className="block text-xs font-semibold mb-1">
                       {lang === 'fa' ? 'وضعیت انتشار' : 'Publication'}
@@ -1361,37 +1356,11 @@ export function AdminDashboard({
                       ? 'ثبت مکان در نقشه'
                       : 'Create Location'}
                   </button>
-                  {editingPlaceId && (
-                    <button
-                      type="button"
-                      onClick={() => setEditingPlaceId(null)}
-                      className="px-3 py-2 rounded-lg bg-[#EBE6DF] text-xs"
-                    >
-                      {lang === 'fa' ? 'انصراف' : 'Cancel'}
-                    </button>
-                  )}
+                  {addNewButton('افزودن مکان جدید', resetPlaceForm)}
                 </div>
               </form>
 
               <div className="lg:col-span-6 space-y-5">
-                {/* Interactive Coordinate Picker Map */}
-                <div className="h-72 rounded-xl overflow-hidden border border-[#806B50]/30 shadow-sm">
-                  <BarzokMapCanvas
-                    lang={lang}
-                    layers={activeLayers}
-                    places={activePlaces}
-                    activeRoute={null}
-                    selectedPlaceId={editingPlaceId}
-                    onSelectPlace={(p) => handleEditPlaceClick(p)}
-                    pickMode={true}
-                    pickedCoords={{ lat: placeLat, lng: placeLng }}
-                    onPickCoords={(coords) => {
-                      setPlaceLat(coords.lat);
-                      setPlaceLng(coords.lng);
-                    }}
-                  />
-                </div>
-
                 {/* Places List */}
                 <div className="space-y-2.5">
                   <h3 className="text-sm font-bold text-[#1C1917]">
@@ -1409,7 +1378,7 @@ export function AdminDashboard({
                           {p.nameFa}
                         </div>
                         <div className="text-xs text-[#57534E] flex items-center gap-2 mt-0.5">
-                          <span>{p.category}</span>
+                          <span>{publicBundle.layers.find((l) => l.id === p.layerId)?.nameFa ?? p.category}</span>
                           <span aria-hidden="true">·</span>
                           <span className="font-mono-num">
                             {p.latitude.toFixed(4)}, {p.longitude.toFixed(4)}
@@ -1509,21 +1478,7 @@ export function AdminDashboard({
                       ? 'ثبت چهره محلی یا پیشه‌ور سنتی'
                       : 'Add Local Person / Artisan'}
                   </h2>
-                  {editingPersonId && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setEditingPersonId(null);
-                        setPersonNameFa('');
-                        setPersonOccupationFa('');
-                        setPersonBioFa('');
-                        setPersonEra('');
-                      }}
-                      className="text-xs text-[#806B50] hover:underline"
-                    >
-                      انصراف از ویرایش
-                    </button>
-                  )}
+                  {addNewButton('افزودن فرد جدید', resetPersonForm)}
                 </div>
                 <div>
                   <label className="block text-xs font-semibold mb-1">نام و نام خانوادگی *</label>
@@ -1643,6 +1598,7 @@ export function AdminDashboard({
                           summaryFa: storySummaryFa || storyTitleFa,
                           contentFa: storyContentFa,
                           narratorName: storyNarrator || null,
+                          referenceLinks: storyRefs,
                         }),
                       });
                       setStatusMessage({ type: 'success', text: 'داستان با موفقیت ویرایش شد.' });
@@ -1654,6 +1610,7 @@ export function AdminDashboard({
                           summaryFa: storySummaryFa || storyTitleFa,
                           contentFa: storyContentFa,
                           narratorName: storyNarrator || null,
+                          referenceLinks: storyRefs,
                           publicationStatus: 'published',
                           verificationStatus: 'verified',
                           isDemo: false,
@@ -1666,6 +1623,7 @@ export function AdminDashboard({
                     setStorySummaryFa('');
                     setStoryContentFa('');
                     setStoryNarrator('');
+                    setStoryRefs([]);
                     await fetchAdminData();
                     await onRefreshPublic();
                   } catch (err: any) {
@@ -1682,21 +1640,7 @@ export function AdminDashboard({
                       ? 'ثبت داستان، خاطره یا تاریخ شفاهی'
                       : 'Add Oral History / Story'}
                   </h2>
-                  {editingStoryId && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setEditingStoryId(null);
-                        setStoryTitleFa('');
-                        setStorySummaryFa('');
-                        setStoryContentFa('');
-                        setStoryNarrator('');
-                      }}
-                      className="text-xs text-[#806B50] hover:underline"
-                    >
-                      انصراف از ویرایش
-                    </button>
-                  )}
+                  {addNewButton('افزودن داستان جدید', resetStoryForm)}
                 </div>
                 <div>
                   <label className="block text-xs font-semibold mb-1">عنوان داستان *</label>
@@ -1737,6 +1681,7 @@ export function AdminDashboard({
                     className="w-full px-3 py-2 rounded-lg border border-[#806B50]/30 text-sm"
                   />
                 </div>
+                <ReferencesEditor refs={storyRefs} onChange={setStoryRefs} />
                 <button
                   type="submit"
                   className="px-5 py-2.5 rounded-lg bg-[#254B36] text-[#F5F2E9] text-xs font-medium hover:bg-[#1d3b2a] transition-colors"
@@ -1775,6 +1720,7 @@ export function AdminDashboard({
                           setStorySummaryFa(st.summaryFa);
                           setStoryContentFa(st.contentFa);
                           setStoryNarrator(st.narratorName || '');
+                          setStoryRefs(parseArr<ReferenceItem>(st.referenceLinks));
                           window.scrollTo({ top: 0, behavior: 'smooth' });
                         }}
                         className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#EBE6DF] hover:bg-[#D6CEBE] text-xs font-medium text-[#1C1917]"
@@ -1815,6 +1761,7 @@ export function AdminDashboard({
                           seasonOrDateFa: eventSeasonFa,
                           descriptionFa: eventDescFa,
                           placeId: eventPlaceId || null,
+                          referenceLinks: eventRefs,
                         }),
                       });
                       setStatusMessage({ type: 'success', text: 'رویداد فرهنگی با موفقیت ویرایش شد.' });
@@ -1826,6 +1773,7 @@ export function AdminDashboard({
                           seasonOrDateFa: eventSeasonFa,
                           descriptionFa: eventDescFa,
                           placeId: eventPlaceId || null,
+                          referenceLinks: eventRefs,
                         }),
                       });
                       setStatusMessage({ type: 'success', text: 'رویداد فرهنگی ثبت شد.' });
@@ -1835,6 +1783,7 @@ export function AdminDashboard({
                     setEventSeasonFa('');
                     setEventDescFa('');
                     setEventPlaceId('');
+                    setEventRefs([]);
                     await fetchAdminData();
                     await onRefreshPublic();
                   } catch (err: any) {
@@ -1847,21 +1796,7 @@ export function AdminDashboard({
                   <h2 className="text-base font-bold">
                     {editingEventId ? 'ویرایش رویداد یا آیین فصلی' : 'ثبت رویداد یا آیین فصلی'}
                   </h2>
-                  {editingEventId && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setEditingEventId(null);
-                        setEventTitleFa('');
-                        setEventSeasonFa('');
-                        setEventDescFa('');
-                        setEventPlaceId('');
-                      }}
-                      className="text-xs text-[#806B50] hover:underline"
-                    >
-                      انصراف از ویرایش
-                    </button>
-                  )}
+                  {addNewButton('افزودن رویداد جدید', resetEventForm)}
                 </div>
                 <div>
                   <label className="block text-xs font-semibold mb-1">عنوان رویداد *</label>
@@ -1909,6 +1844,7 @@ export function AdminDashboard({
                     className="w-full px-3 py-2 rounded-lg border border-[#806B50]/30 text-sm"
                   />
                 </div>
+                <ReferencesEditor refs={eventRefs} onChange={setEventRefs} />
                 <button
                   type="submit"
                   className="px-5 py-2.5 rounded-lg bg-[#254B36] text-[#F5F2E9] text-xs font-medium hover:bg-[#1d3b2a] transition-colors"
@@ -1941,6 +1877,7 @@ export function AdminDashboard({
                           setEventSeasonFa(ev.seasonOrDateFa);
                           setEventDescFa(ev.descriptionFa);
                           setEventPlaceId(ev.placeId || '');
+                          setEventRefs(parseArr<ReferenceItem>(ev.referenceLinks));
                           window.scrollTo({ top: 0, behavior: 'smooth' });
                         }}
                         className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#EBE6DF] hover:bg-[#D6CEBE] text-xs font-medium text-[#1C1917]"
@@ -2024,24 +1961,7 @@ export function AdminDashboard({
                       ? 'ویرایش مسیر داستانی و پیاده‌روی'
                       : 'ایجاد مسیر داستانی و پیاده‌روی'}
                   </h2>
-                  {editingRouteId && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setEditingRouteId(null);
-                        setRouteTitleFa('');
-                        setRouteDescFa('');
-                        setRouteDuration(60);
-                        setRouteDistance(1.5);
-                        setRouteDifficulty('easy');
-                        setRouteColor('#D6A83F');
-                        setRouteStopPlaceIds([]);
-                      }}
-                      className="text-xs text-[#806B50] hover:underline"
-                    >
-                      انصراف از ویرایش
-                    </button>
-                  )}
+                  {addNewButton('افزودن مسیر جدید', resetRouteForm)}
                 </div>
                 <div>
                   <label className="block text-xs font-semibold mb-1">عنوان مسیر *</label>
@@ -2219,6 +2139,8 @@ export function AdminDashboard({
           )}
 
           {/* TAB C5: MEDIA ARCHIVE */}
+          {activeTab === 'wpmedia' && <PlaceMediaManager lang={lang} places={publicBundle.places} />}
+
           {activeTab === 'media' && (
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
               <form
@@ -2265,20 +2187,7 @@ export function AdminDashboard({
                       ? 'ویرایش عکس یا سند آرشیوی'
                       : 'افزودن عکس یا سند به آرشیو رسانه'}
                   </h2>
-                  {editingMediaId && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setEditingMediaId(null);
-                        setMediaTitleFa('');
-                        setMediaUrl('');
-                        setMediaCaptionFa('');
-                      }}
-                      className="text-xs text-[#806B50] hover:underline"
-                    >
-                      انصراف از ویرایش
-                    </button>
-                  )}
+                  {addNewButton('افزودن رسانه‌ی جدید', resetMediaForm)}
                 </div>
                 <div>
                   <label className="block text-xs font-semibold mb-1">عنوان رسانه *</label>

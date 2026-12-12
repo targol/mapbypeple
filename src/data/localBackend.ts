@@ -110,9 +110,78 @@ function writeStorage(db: LocalDb) {
   }
 }
 
+// --- Data published on the host (data.json next to index.html) --------------------------------
+// Visitors always see data.json when it exists. An admin's own unsaved edits live in
+// localStorage and are flagged "dirty" until they are published with the "publish" button.
+const DIRTY_KEY = `${STORAGE_KEY}:dirty`;
+let hosted: LocalDb | null = null;
+let hostedLoad: Promise<void> | null = null;
+
+function loadHosted(): Promise<void> {
+  if (!hostedLoad) {
+    hostedLoad = (async () => {
+      try {
+        const res = await fetch(`data.json?t=${Date.now()}`, { cache: 'no-store' });
+        if (!res.ok) return;
+        const json = await res.json();
+        if (json && Array.isArray(json.layers) && Array.isArray(json.places)) hosted = json as LocalDb;
+      } catch {
+        // no data.json on this host (or opened from a dev server): the built-in seed is used
+      }
+    })();
+  }
+  return hostedLoad;
+}
+
+export function isDirty(): boolean {
+  try {
+    return window.localStorage.getItem(DIRTY_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function setDirty(value: boolean) {
+  try {
+    if (value) window.localStorage.setItem(DIRTY_KEY, '1');
+    else window.localStorage.removeItem(DIRTY_KEY);
+  } catch {
+    // ignore
+  }
+  window.dispatchEvent(new Event('barzok-dirty-changed'));
+}
+
+/** Everything that may be published. Visitors' private submissions (contributions) never leave the browser. */
+export function getPublishSnapshot() {
+  const db = getDb();
+  const { contributions: _c, media: _m, ...rest } = db;
+  return clone(rest);
+}
+
+export function markPublished() {
+  setDirty(false);
+}
+
+/** Drop unsaved local edits and show the host's version again. */
+export function discardLocalEdits() {
+  cache = null;
+  try {
+    window.localStorage.removeItem(STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+  setDirty(false);
+}
+
 function getDb(): LocalDb {
   if (!cache) {
-    cache = readStorage() ?? seedDb();
+    const local = readStorage();
+    if (local && isDirty()) cache = local;
+    else if (hosted) {
+      cache = clone(hosted);
+      (cache as LocalDb).contributions = local?.contributions ?? [];
+      (cache as LocalDb).media = local?.media ?? [];
+    } else cache = local ?? seedDb();
     for (const key of COLLECTIONS) {
       if (!Array.isArray(cache[key])) (cache as any)[key] = [];
     }
@@ -122,12 +191,15 @@ function getDb(): LocalDb {
 
 function commit() {
   writeStorage(getDb());
+  setDirty(true);
 }
 
 /** Throw away local edits and go back to the JSON seed. */
 export function resetLocalData() {
-  cache = seedDb();
-  writeStorage(cache);
+  cache = hosted ? null : seedDb();
+  if (cache) writeStorage(cache);
+  else discardLocalEdits();
+  setDirty(false);
 }
 
 // Seed image paths are relative ("images/barzok/x.jpg"); make them absolute against BASE_URL.
@@ -180,6 +252,14 @@ function setPlacePeople(placeId: string, personIds: string[]) {
     if (valid.has(personId)) {
       db.placePeople.push({ id: newId('pp'), placeId, personId });
     }
+  }
+}
+
+function setPlaceEvents(placeId: string, eventIds: string[]) {
+  const db = getDb();
+  for (const ev of db.events) {
+    if (eventIds.includes(ev.id)) ev.placeId = placeId;
+    else if (ev.placeId === placeId) ev.placeId = null;
   }
 }
 
@@ -519,6 +599,8 @@ function createPlace(b: Body) {
     shortIntroEn: b.shortIntroEn || null,
     fullDescriptionFa: (b.fullDescriptionFa && String(b.fullDescriptionFa).trim()) || shortIntroFa,
     fullDescriptionEn: b.fullDescriptionEn || null,
+    ...(b.geometry ? { geometry: b.geometry } : {}),
+    neighbourhoodId: b.neighbourhoodId || null,
     latitude: normalizeCoord(b.latitude, BARZOK_CENTER.lat),
     longitude: normalizeCoord(b.longitude, BARZOK_CENTER.lng),
     historicalInfoFa: b.historicalInfoFa || null,
@@ -529,6 +611,7 @@ function createPlace(b: Body) {
     recentPhotos: asJsonString(b.recentPhotos, []),
     audioRecordings: asJsonString(b.audioRecordings, []),
     videoLinks: asJsonString(b.videoLinks, []),
+    referenceLinks: asJsonString(b.referenceLinks, []),
     sourceReference: b.sourceReference || null,
     documentationDate: b.documentationDate || null,
     contributorName: b.contributorName || null,
@@ -541,6 +624,7 @@ function createPlace(b: Body) {
   };
   db.places.push(place);
   setPlacePeople(place.id, Array.isArray(b.personIds) ? b.personIds : []);
+  if (Array.isArray(b.eventIds)) setPlaceEvents(place.id, b.eventIds);
   setPlaceStories(place.id, Array.isArray(b.storyIds) ? b.storyIds : []);
   commit();
   return place;
@@ -550,18 +634,19 @@ function updatePlace(id: string, b: Body) {
   const db = getDb();
   const place = db.places.find((p) => p.id === id);
   if (!place) throw new Error('مکان موردنظر یافت نشد.');
-  const { personIds, storyIds, ...fields } = stripImmutable(b);
+  const { personIds, storyIds, eventIds, ...fields } = stripImmutable(b);
   const payload: Body = { ...fields };
 
   if (payload.latitude !== undefined) payload.latitude = normalizeCoord(payload.latitude, BARZOK_CENTER.lat);
   if (payload.longitude !== undefined) payload.longitude = normalizeCoord(payload.longitude, BARZOK_CENTER.lng);
-  for (const key of ['additionalLayerIds', 'historicalPhotos', 'recentPhotos', 'audioRecordings', 'videoLinks']) {
+  for (const key of ['additionalLayerIds', 'historicalPhotos', 'recentPhotos', 'audioRecordings', 'videoLinks', 'referenceLinks']) {
     if (payload[key] && typeof payload[key] !== 'string') payload[key] = JSON.stringify(payload[key]);
   }
   if (payload.layerId !== undefined) payload.layerId = validLayerId(payload.layerId);
 
   Object.assign(place, payload, { updatedAt: nowIso() });
   if (Array.isArray(personIds)) setPlacePeople(id, personIds);
+  if (Array.isArray(eventIds)) setPlaceEvents(id, eventIds);
   if (Array.isArray(storyIds)) setPlaceStories(id, storyIds);
   commit();
   return place;
@@ -612,6 +697,7 @@ function createStory(b: Body) {
     audioUrl: b.audioUrl || null,
     imageUrl: b.imageUrl || null,
     recordedDate: b.recordedDate || null,
+    referenceLinks: asJsonString(b.referenceLinks, []),
     sourceReference: b.sourceReference || null,
     contributorName: b.contributorName || null,
     publicationStatus: b.publicationStatus || 'published',
@@ -640,6 +726,7 @@ function createEvent(b: Body) {
     seasonOrDateFa: b.seasonOrDateFa,
     seasonOrDateEn: b.seasonOrDateEn || null,
     eventType: b.eventType || 'ritual',
+    referenceLinks: asJsonString(b.referenceLinks, []),
     sourceReference: b.sourceReference || null,
     publicationStatus: b.publicationStatus || 'published',
     verificationStatus: b.verificationStatus || 'verified',
@@ -721,7 +808,9 @@ function updateFlat(collection: 'layers' | 'people' | 'events' | 'media', id: st
   const db = getDb();
   const row = (db[collection] as { id: string }[]).find((r) => r.id === id);
   if (!row) throw new Error('رکورد موردنظر یافت نشد.');
-  Object.assign(row, stripImmutable(b), collection === 'layers' || collection === 'people' ? { updatedAt: nowIso() } : {});
+  const flat = stripImmutable(b);
+  if (flat.referenceLinks && typeof flat.referenceLinks !== 'string') flat.referenceLinks = JSON.stringify(flat.referenceLinks);
+  Object.assign(row, flat, collection === 'layers' || collection === 'people' ? { updatedAt: nowIso() } : {});
   commit();
   return row;
 }
@@ -731,6 +820,7 @@ function updateStory(id: string, b: Body) {
   const story = db.stories.find((s) => s.id === id);
   if (!story) throw new Error('داستان موردنظر یافت نشد.');
   const { placeIds, ...fields } = stripImmutable(b);
+  if (fields.referenceLinks && typeof fields.referenceLinks !== 'string') fields.referenceLinks = JSON.stringify(fields.referenceLinks);
   Object.assign(story, fields);
   if (Array.isArray(placeIds)) setStoryPlaces(id, placeIds);
   commit();
@@ -804,6 +894,7 @@ function deleteRecord(resource: string, id: string) {
 // ---------------------------------------------------------------------------
 
 export async function handleLocalRequest(method: string, rawPath: string, body?: Body): Promise<any> {
+  await loadHosted();
   const verb = method.toUpperCase();
   const parts = rawPath.split('?')[0].split('/').filter(Boolean); // ['api','admin','places',':id']
   if (parts[0] !== 'api') throw new Error(`Unknown route: ${rawPath}`);

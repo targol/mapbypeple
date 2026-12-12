@@ -26,8 +26,9 @@ import { BARZOK_CENTER, LayerRecord, PlaceRecord } from '../../types';
 import { LayerIcon } from '../LayerIcon';
 import { distanceMeters } from '../../utils/geo';
 import type { BarzokMapCanvasProps } from './mapTypes';
+import { neighbourhoodPolygons } from '../../utils/neighbourhood';
 
-type TileStyle = 'osm' | 'topo';
+type TileStyle = 'osm' | 'topo' | 'sat';
 
 // Free, keyless tile sources. Both are built on OpenStreetMap data and require attribution.
 // OSM's public tile servers are fine for a prototype; for a busy public site use a hosted
@@ -41,6 +42,14 @@ const TILE_SOURCES: Record<
     attribution:
       '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap</a> contributors',
     maxNativeZoom: 19,
+  },
+  // Satellite photos (Esri World Imagery): free without a key for light use, attribution required.
+  // Zoomed past the last real tile level, Leaflet simply enlarges the tiles instead of showing grey.
+  sat: {
+    url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+    attribution:
+      'Tiles &copy; Esri &mdash; Source: Esri, Maxar, Earthstar Geographics, and the GIS User Community',
+    maxNativeZoom: 18,
   },
   topo: {
     url: 'https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png',
@@ -80,10 +89,11 @@ function buildPlaceIcon(opts: {
   count: number;
   label: string | null;
   size: number;
+  dim?: boolean;
 }) {
   const svg = renderToStaticMarkup(<LayerIcon name={opts.iconName} className="" />);
   const html = `
-    <div class="barzok-pin${opts.selected ? ' is-selected' : ''}" style="--s:${opts.size}px">
+    <div class="barzok-pin${opts.selected ? ' is-selected' : ''}${opts.dim ? ' is-dim' : ''}" style="--s:${opts.size}px">
       <div class="barzok-pin__dot" style="background-color:${escapeHtml(opts.color)}">${svg}</div>
       ${opts.count > 1 && opts.size >= 26 ? `<span class="barzok-pin__count">${opts.count}</span>` : ''}
       ${opts.label ? `<div class="barzok-pin__label" dir="auto">${escapeHtml(opts.label)}</div>` : ''}
@@ -182,9 +192,39 @@ function FitRoute({ routeId, points }: { routeId: string | null; points: [number
   const map = useMap();
   useEffect(() => {
     if (!routeId || points.length < 2) return;
-    map.fitBounds(L.latLngBounds(points), { padding: [40, 40], maxZoom: 17, animate: true });
+    // leave room at the bottom for the route card
+    map.fitBounds(L.latLngBounds(points), {
+      paddingTopLeft: [30, 100],
+      paddingBottomRight: [30, window.innerHeight < 700 ? 280 : 340],
+      maxZoom: 17,
+      animate: true,
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [routeId, map]);
+  return null;
+}
+
+// While following, keep the visitor in the middle of the map. Dragging the map hands control back.
+function FollowUser({
+  follow,
+  position,
+  onFollowChange,
+}: {
+  follow: boolean;
+  position: { lat: number; lng: number } | null;
+  onFollowChange?: (follow: boolean) => void;
+}) {
+  const map = useMap();
+  useMapEvents({
+    dragstart() {
+      if (follow) onFollowChange?.(false);
+    },
+  });
+  useEffect(() => {
+    if (!follow || !position) return;
+    map.setView([position.lat, position.lng], Math.max(map.getZoom(), 17), { animate: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [follow, position?.lat, position?.lng, map]);
   return null;
 }
 
@@ -239,8 +279,14 @@ export function LeafletMapCanvas({
   onPickCoords,
   userPosition = null,
   onLocateMe,
+  followUser = false,
+  onFollowChange,
+  showHoods: showHoodsProp,
 }: BarzokMapCanvasProps) {
   const [tileStyle, setTileStyle] = useState<TileStyle>('osm');
+  const [showHoodsLocal, setShowHoodsLocal] = useState(true);
+  const showHoods = showHoodsProp ?? showHoodsLocal;
+  const setShowHoods = setShowHoodsLocal;
   const [map, setMap] = useState<L.Map | null>(null);
   const [zoom, setZoom] = useState<number>(BARZOK_CENTER.defaultZoom);
   const [center, setCenter] = useState<{ lat: number; lng: number }>({
@@ -294,6 +340,11 @@ export function LeafletMapCanvas({
     return result;
   }, [places, layerDict, selectedPlaceId]);
 
+  const routeStopIds = useMemo(
+    () => new Set((activeRoute?.stops ?? []).map((st) => st.placeId)),
+    [activeRoute]
+  );
+
   const markers = useMemo(
     () =>
       positionedPlaces.map((pp) => {
@@ -306,8 +357,9 @@ export function LeafletMapCanvas({
             iconName: pp.layer?.icon || 'landmark',
             selected,
             count: pp.coLocatedCount,
+            dim: Boolean(activeRoute) && !routeStopIds.has(pp.place.id) && !selected,
             label:
-              labelsOn || selected
+              labelsOn || selected || (activeRoute && zoom >= 16 && routeStopIds.has(pp.place.id))
                 ? lang === 'fa'
                   ? pp.place.nameFa
                   : pp.place.nameEn || pp.place.nameFa
@@ -316,8 +368,19 @@ export function LeafletMapCanvas({
           }),
         };
       }),
-    [positionedPlaces, selectedPlaceId, lang, labelsOn, size]
+    [positionedPlaces, selectedPlaceId, lang, labelsOn, size, activeRoute, routeStopIds, zoom]
   );
+
+  // Neighbourhood outlines + names, drawn even when the neighbourhood layer itself is switched off.
+  const hoodOverlay = useMemo(() => {
+    const visible = new Set(places.map((p) => p.id));
+    return neighbourhoodPolygons(allPlaces ?? places).map((h) => {
+      const ring = h.geometry!.coordinates;
+      const lat = ring.reduce((a, c) => a + c[0], 0) / ring.length;
+      const lng = ring.reduce((a, c) => a + c[1], 0) / ring.length;
+      return { place: h, ring, center: [lat, lng] as [number, number], layerShown: visible.has(h.id) };
+    });
+  }, [allPlaces, places]);
 
   const shapes = useMemo(() => places.filter((p) => p.geometry), [places]);
 
@@ -361,6 +424,7 @@ export function LeafletMapCanvas({
 
   const handleLocate = () => {
     onLocateMe?.();
+    onFollowChange?.(true);
     if (userPosition && map) {
       map.flyTo([userPosition.lat, userPosition.lng], Math.max(map.getZoom(), 17), { duration: 0.6 });
     }
@@ -397,6 +461,31 @@ export function LeafletMapCanvas({
           />
           <PanToSelected target={selectedTarget} />
           <FitRoute routeId={activeRoute?.id ?? null} points={routeData.line} />
+
+          {/* Neighbourhood boundaries and names */}
+          {showHoods &&
+            hoodOverlay.map((h) => (
+              <React.Fragment key={`hood-${h.place.id}`}>
+                {!h.layerShown && (
+                  <Polygon
+                    positions={h.ring}
+                    interactive={false}
+                    pathOptions={{ color: h.place.geometry?.color || '#7A4E9C', weight: 2, dashArray: '8 6', fillOpacity: 0.04 }}
+                  />
+                )}
+                <Marker
+                  position={h.center}
+                  interactive={false}
+                  icon={L.divIcon({
+                    html: `<div class="barzok-hood-label" dir="auto">${escapeHtml(
+                      lang === 'fa' ? h.place.nameFa : h.place.nameEn || h.place.nameFa
+                    )}</div>`,
+                    className: 'barzok-divicon',
+                    iconSize: [0, 0],
+                  })}
+                />
+              </React.Fragment>
+            ))}
 
           {/* Lines and areas (water channels, gardens, neighbourhoods, streets, hills) */}
           {shapes.map((p) => {
@@ -498,6 +587,7 @@ export function LeafletMapCanvas({
           )}
 
           <UserLayer position={userPosition} />
+          <FollowUser follow={followUser} position={userPosition} onFollowChange={onFollowChange} />
         </MapContainer>
       </div>
 
@@ -507,6 +597,7 @@ export function LeafletMapCanvas({
           <LayersIcon className="w-3.5 h-3.5 text-[#254B36] mx-1 hidden sm:inline" />
           {[
             { id: 'osm' as TileStyle, labelFa: 'نقشه خیابان‌ها', labelEn: 'Map' },
+            { id: 'sat' as TileStyle, labelFa: 'ماهواره', labelEn: 'Satellite' },
             { id: 'topo' as TileStyle, labelFa: 'توپوگرافی', labelEn: 'Terrain' },
           ].map((mode) => (
             <button
@@ -523,6 +614,19 @@ export function LeafletMapCanvas({
             </button>
           ))}
         </div>
+
+        {hoodOverlay.length > 0 && showHoodsProp === undefined && (
+          <button
+            type="button"
+            onClick={() => setShowHoods((v) => !v)}
+            aria-pressed={showHoods}
+            className={`px-3 py-1.5 rounded-lg border border-[#806B50]/35 shadow-md text-[11px] font-semibold w-fit ${
+              showHoods ? 'bg-[#254B36] text-[#F5F2E9]' : 'bg-[#F5F2E9]/95 text-[#1C1917]'
+            }`}
+          >
+            {lang === 'fa' ? 'مرز و نام محله‌ها' : 'Neighbourhoods'}
+          </button>
+        )}
 
         <div className="flex flex-col bg-[#F5F2E9]/95 border border-[#806B50]/35 rounded-lg shadow-md overflow-hidden w-fit">
           <button
@@ -555,10 +659,10 @@ export function LeafletMapCanvas({
             <button
               type="button"
               onClick={handleLocate}
-              title={lang === 'fa' ? 'مکان من' : 'My location'}
+              title={lang === 'fa' ? 'مکان من و دنبال کردن' : 'My location (follow)'}
               aria-label={lang === 'fa' ? 'مکان من' : 'My location'}
               className={`p-2.5 hover:bg-[#EBE6DF] transition-colors flex items-center justify-center ${
-                userPosition ? 'text-[#1a73e8]' : 'text-[#1C1917]'
+                followUser ? 'bg-[#1a73e8] text-white' : userPosition ? 'text-[#1a73e8]' : 'text-[#1C1917]'
               }`}
             >
               <Navigation className="w-4 h-4" />
