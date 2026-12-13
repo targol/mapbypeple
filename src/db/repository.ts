@@ -514,149 +514,133 @@ export async function ensureInitialDemoDataSeeded() {
   }
 }
 
-// Automatically sync approved community contributions into places (and stories/people)
-export async function syncApprovedContributionsToPlaces() {
+// Sync a single contribution into places/stories when its moderation status is updated by an admin
+export async function syncSingleContributionToPlace(contribId: string) {
   try {
-    const allContribs = await db.select().from(contributions);
-    if (allContribs.length === 0) return;
+    const [c] = await db.select().from(contributions).where(eq(contributions.id, contribId));
+    if (!c) return;
 
     const allLayers = await db.select().from(layers).orderBy(asc(layers.displayOrder));
-    const existingPlaces = await db.select().from(places);
-    const existingStories = await db.select().from(stories);
-
     const layerBySlug: Record<string, string> = {};
     for (const l of allLayers) {
       layerBySlug[l.slug] = l.id;
     }
     const defaultLayerId = allLayers[0]?.id || null;
 
-    const placeBySlug: Record<string, (typeof existingPlaces)[number]> = {};
-    for (const p of existingPlaces) {
-      placeBySlug[p.slug] = p;
-    }
+    const placeSlug = `contrib-place-${c.id}`;
+    const [existingPlace] = await db.select().from(places).where(eq(places.slug, placeSlug));
 
-    const storyBySlug: Record<string, (typeof existingStories)[number]> = {};
-    for (const s of existingStories) {
-      storyBySlug[s.slug] = s;
-    }
+    if (c.moderationStatus === 'approved') {
+      let targetLayerId = defaultLayerId;
+      let targetCategory = 'میراث و معماری';
 
-    for (const c of allContribs) {
-      const placeSlug = `contrib-place-${c.id}`;
-      const existingPlace = placeBySlug[placeSlug];
+      if (c.submissionType === 'historical_location') {
+        targetLayerId = layerBySlug['heritage-architecture'] || defaultLayerId;
+        targetCategory = 'میراث و معماری';
+      } else if (c.submissionType === 'old_photograph' || c.submissionType === 'personal_memory') {
+        targetLayerId = layerBySlug['memories-documents'] || defaultLayerId;
+        targetCategory = 'خاطرات و اسناد';
+      } else if (c.submissionType === 'local_person') {
+        targetLayerId = layerBySlug['people-occupations'] || defaultLayerId;
+        targetCategory = 'مردم و مشاغل';
+      } else if (c.submissionType === 'traditional_custom') {
+        targetLayerId = layerBySlug['culture-rituals'] || defaultLayerId;
+        targetCategory = 'فرهنگ و آیین‌ها';
+      } else if (c.submissionType === 'environmental_cultural') {
+        targetLayerId = layerBySlug['nature-environment'] || defaultLayerId;
+        targetCategory = 'طبیعت و محیط‌زیست';
+      }
 
-      if (c.moderationStatus === 'approved') {
-        let targetLayerId = defaultLayerId;
-        let targetCategory = 'میراث و معماری';
+      let ensuredPlaceId = existingPlace?.id;
 
-        if (c.submissionType === 'historical_location') {
-          targetLayerId = layerBySlug['heritage-architecture'] || defaultLayerId;
-          targetCategory = 'میراث و معماری';
-        } else if (c.submissionType === 'old_photograph' || c.submissionType === 'personal_memory') {
-          targetLayerId = layerBySlug['memories-documents'] || defaultLayerId;
-          targetCategory = 'خاطرات و اسناد';
-        } else if (c.submissionType === 'local_person') {
-          targetLayerId = layerBySlug['people-occupations'] || defaultLayerId;
-          targetCategory = 'مردم و مشاغل';
-        } else if (c.submissionType === 'traditional_custom') {
-          targetLayerId = layerBySlug['culture-rituals'] || defaultLayerId;
-          targetCategory = 'فرهنگ و آیین‌ها';
-        } else if (c.submissionType === 'environmental_cultural') {
-          targetLayerId = layerBySlug['nature-environment'] || defaultLayerId;
-          targetCategory = 'طبیعت و محیط‌زیست';
-        }
+      if (!existingPlace) {
+        const [insertedPlace] = await db
+          .insert(places)
+          .values({
+            slug: placeSlug,
+            layerId: targetLayerId,
+            additionalLayerIds: JSON.stringify([]),
+            nameFa: c.title,
+            nameEn: null,
+            category: targetCategory,
+            shortIntroFa: c.description,
+            shortIntroEn: null,
+            fullDescriptionFa: c.description,
+            fullDescriptionEn: null,
+            latitude: c.latitude ?? 33.7925,
+            longitude: c.longitude ?? 51.2292,
+            historicalInfoFa: null,
+            historicalInfoEn: null,
+            currentStatusFa: 'ثبت‌شده از طریق مشارکت مردمی',
+            currentStatusEn: 'Community Contributed Record',
+            historicalPhotos: JSON.stringify([]),
+            recentPhotos: c.mediaUrl
+              ? JSON.stringify([
+                  {
+                    url: c.mediaUrl,
+                    captionFa: c.title,
+                    year: 'مشارکت مردمی',
+                  },
+                ])
+              : JSON.stringify([]),
+            audioRecordings: JSON.stringify([]),
+            videoLinks: JSON.stringify([]),
+            sourceReference: `مشارکت مردمی (${c.contributorName})`,
+            documentationDate: '۱۴۰۵',
+            contributorName: c.contributorName,
+            contributorApproved: true,
+            publicationStatus: 'published',
+            verificationStatus: 'community',
+            isDemo: false,
+          })
+          .returning();
+        ensuredPlaceId = insertedPlace?.id;
+      } else if (existingPlace.publicationStatus !== 'published') {
+        await db
+          .update(places)
+          .set({ publicationStatus: 'published', updatedAt: new Date() })
+          .where(eq(places.id, existingPlace.id));
+      }
 
-        let ensuredPlaceId = existingPlace?.id;
-
-        if (!existingPlace) {
-          const [insertedPlace] = await db
-            .insert(places)
+      if (c.submissionType === 'personal_memory' && ensuredPlaceId) {
+        const storySlug = `contrib-story-${c.id}`;
+        const [existingStory] = await db.select().from(stories).where(eq(stories.slug, storySlug));
+        if (!existingStory) {
+          const [insertedStory] = await db
+            .insert(stories)
             .values({
-              slug: placeSlug,
-              layerId: targetLayerId,
-              additionalLayerIds: JSON.stringify([]),
-              nameFa: c.title,
-              nameEn: null,
-              category: targetCategory,
-              shortIntroFa: c.description,
-              shortIntroEn: null,
-              fullDescriptionFa: c.description,
-              fullDescriptionEn: null,
-              latitude: c.latitude ?? 33.7925,
-              longitude: c.longitude ?? 51.2292,
-              historicalInfoFa: null,
-              historicalInfoEn: null,
-              currentStatusFa: 'ثبت‌شده از طریق مشارکت مردمی',
-              currentStatusEn: 'Community Contributed Record',
-              historicalPhotos: JSON.stringify([]),
-              recentPhotos: c.mediaUrl
-                ? JSON.stringify([
-                    {
-                      url: c.mediaUrl,
-                      captionFa: c.title,
-                      year: 'مشارکت مردمی',
-                    },
-                  ])
-                : JSON.stringify([]),
-              audioRecordings: JSON.stringify([]),
-              videoLinks: JSON.stringify([]),
+              slug: storySlug,
+              titleFa: c.title,
+              titleEn: null,
+              summaryFa: c.description.slice(0, 180),
+              summaryEn: null,
+              contentFa: c.description,
+              contentEn: null,
+              narratorName: c.contributorName,
+              imageUrl: c.mediaUrl || null,
               sourceReference: `مشارکت مردمی (${c.contributorName})`,
-              documentationDate: '۱۴۰۵',
               contributorName: c.contributorName,
-              contributorApproved: true,
               publicationStatus: 'published',
               verificationStatus: 'community',
               isDemo: false,
             })
             .returning();
-          ensuredPlaceId = insertedPlace?.id;
-        } else if (existingPlace.publicationStatus !== 'published') {
-          await db
-            .update(places)
-            .set({ publicationStatus: 'published', updatedAt: new Date() })
-            .where(eq(places.id, existingPlace.id));
-        }
-
-        // If submissionType is personal_memory, also ensure a Story record exists and is linked
-        if (c.submissionType === 'personal_memory' && ensuredPlaceId) {
-          const storySlug = `contrib-story-${c.id}`;
-          if (!storyBySlug[storySlug]) {
-            const [insertedStory] = await db
-              .insert(stories)
-              .values({
-                slug: storySlug,
-                titleFa: c.title,
-                titleEn: null,
-                summaryFa: c.description.slice(0, 180),
-                summaryEn: null,
-                contentFa: c.description,
-                contentEn: null,
-                narratorName: c.contributorName,
-                imageUrl: c.mediaUrl || null,
-                sourceReference: `مشارکت مردمی (${c.contributorName})`,
-                contributorName: c.contributorName,
-                publicationStatus: 'published',
-                verificationStatus: 'community',
-                isDemo: false,
-              })
-              .returning();
-            if (insertedStory) {
-              await db.insert(placeStories).values({
-                placeId: ensuredPlaceId,
-                storyId: insertedStory.id,
-              });
-            }
+          if (insertedStory) {
+            await db.insert(placeStories).values({
+              placeId: ensuredPlaceId,
+              storyId: insertedStory.id,
+            });
           }
         }
-      } else if (existingPlace && existingPlace.publicationStatus === 'published') {
-        // If contribution was unapproved or rejected, hide the corresponding place from public view
-        await db
-          .update(places)
-          .set({ publicationStatus: 'draft', updatedAt: new Date() })
-          .where(eq(places.id, existingPlace.id));
       }
+    } else if (existingPlace && existingPlace.publicationStatus === 'published') {
+      await db
+        .update(places)
+        .set({ publicationStatus: 'draft', updatedAt: new Date() })
+        .where(eq(places.id, existingPlace.id));
     }
   } catch (error) {
-    console.error('Error in syncApprovedContributionsToPlaces:', error);
+    console.error('Error in syncSingleContributionToPlace:', error);
   }
 }
 
@@ -664,7 +648,6 @@ export async function syncApprovedContributionsToPlaces() {
 export async function getPublicMapBundle() {
   try {
     await ensureInitialDemoDataSeeded();
-    await syncApprovedContributionsToPlaces();
 
     const allLayers = await db
       .select()
@@ -733,7 +716,6 @@ export async function getPublicMapBundle() {
 export async function getAdminBundle() {
   try {
     await ensureInitialDemoDataSeeded();
-    await syncApprovedContributionsToPlaces();
 
     const allLayers = await db.select().from(layers).orderBy(asc(layers.displayOrder));
     const allPlaces = await db.select().from(places).orderBy(desc(places.createdAt));
@@ -977,11 +959,40 @@ export async function updatePlaceRecord(
 
 export async function deletePlaceRecord(id: string) {
   try {
+    const [target] = await db.select().from(places).where(eq(places.id, id));
+    if (!target) {
+      return { success: true, deletedId: id };
+    }
+
+    // Explicitly clean up dependent join/child records so FK constraints can never block deletion
+    await db.delete(routeStops).where(eq(routeStops.placeId, id));
+    await db.delete(placePeople).where(eq(placePeople.placeId, id));
+    await db.delete(placeStories).where(eq(placeStories.placeId, id));
+    await db.update(events).set({ placeId: null }).where(eq(events.placeId, id));
+    await db.update(media).set({ placeId: null }).where(eq(media.placeId, id));
+    await db.update(activities).set({ placeId: null }).where(eq(activities.placeId, id));
+
     await db.delete(places).where(eq(places.id, id));
-    return { success: true };
+
+    // If this place originated from a community contribution, note deletion so moderation reflects reality
+    if (target.slug && target.slug.startsWith('contrib-place-')) {
+      const contribId = target.slug.slice('contrib-place-'.length);
+      if (contribId) {
+        await db
+          .update(contributions)
+          .set({
+            moderationStatus: 'rejected',
+            adminNotes: 'مکان مرتبط توسط مدیر از نقشه حذف شد.',
+            updatedAt: new Date(),
+          })
+          .where(eq(contributions.id, contribId));
+      }
+    }
+
+    return { success: true, deletedId: id };
   } catch (error) {
     console.error('Database query failed in deletePlaceRecord:', error);
-    throw new Error('Failed to delete location.', { cause: error });
+    throw new Error('خطا در حذف مکان از پایگاه داده.', { cause: error });
   }
 }
 
@@ -1239,8 +1250,8 @@ export async function updateContributionStatus(
       .where(eq(contributions.id, id))
       .returning();
 
-    // Immediately sync approved contribution to places/stories (or unpublish if unapproved)
-    await syncApprovedContributionsToPlaces();
+    // Immediately sync this contribution to places/stories (or unpublish if unapproved)
+    await syncSingleContributionToPlace(id);
 
     return updated;
   } catch (error) {

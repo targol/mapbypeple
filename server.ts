@@ -31,6 +31,11 @@ import {
   updateRouteRecord,
   updateStoryRecord,
 } from './src/db/repository.ts';
+import {
+  generateBarzokGeoJson,
+  generateBarzokKml,
+  generateBarzokNetworkLinkKml,
+} from './src/services/kmlExportService.ts';
 
 dotenv.config();
 
@@ -56,6 +61,87 @@ async function startServer() {
     } catch (error: any) {
       console.error('Error in GET /api/public/map-bundle:', error);
       res.status(500).json({ error: error.message || 'Failed to load map data' });
+    }
+  });
+
+  // Public Google My Maps / Google Earth KML export endpoint
+  app.get('/api/public/export/barzok-mymaps.kml', async (req, res) => {
+    try {
+      const bundle = await getPublicMapBundle();
+      const includeDemo = req.query.includeDemo !== 'false';
+      const layerId = typeof req.query.layerId === 'string' && req.query.layerId ? req.query.layerId : undefined;
+      const placeId = typeof req.query.placeId === 'string' && req.query.placeId ? req.query.placeId : undefined;
+      const shouldDownload = req.query.download === '1' || req.query.download === 'true';
+
+      const host = req.get('host') || `localhost:${PORT}`;
+      const proto = (req.headers['x-forwarded-proto'] as string)?.split(',')[0]?.trim() || req.protocol || 'https';
+      const baseUrl = (process.env.APP_URL || `${proto}://${host}`).replace(/\/$/, '');
+
+      const kmlXml = generateBarzokKml({
+        layers: bundle.layers as any,
+        places: bundle.places as any,
+        routes: bundle.routes as any,
+        baseUrl,
+        includeDemo,
+        layerId,
+        placeId,
+      });
+
+      res.setHeader('Content-Type', 'application/vnd.google-earth.kml+xml; charset=utf-8');
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Cache-Control', 'public, max-age=60');
+      if (shouldDownload) {
+        const filename = placeId ? `barzok-place-${placeId.slice(0, 8)}.kml` : 'barzok-people-map.kml';
+        res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+      }
+      res.send(kmlXml);
+    } catch (error: any) {
+      console.error('Error in GET /api/public/export/barzok-mymaps.kml:', error);
+      res.status(500).json({ error: error.message || 'Failed to generate KML export' });
+    }
+  });
+
+  // Public Google Earth Live-Sync KML NetworkLink wrapper
+  app.get('/api/public/export/barzok-live-sync.kml', (req, res) => {
+    try {
+      const includeDemo = req.query.includeDemo !== 'false';
+      const host = req.get('host') || `localhost:${PORT}`;
+      const proto = (req.headers['x-forwarded-proto'] as string)?.split(',')[0]?.trim() || req.protocol || 'https';
+      const baseUrl = (process.env.APP_URL || `${proto}://${host}`).replace(/\/$/, '');
+      const feedUrl = `${baseUrl}/api/public/export/barzok-mymaps.kml${includeDemo ? '' : '?includeDemo=false'}`;
+
+      const kmlXml = generateBarzokNetworkLinkKml(feedUrl);
+      res.setHeader('Content-Type', 'application/vnd.google-earth.kml+xml; charset=utf-8');
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Content-Disposition', 'attachment; filename="barzok-google-earth-live-sync.kml"');
+      res.send(kmlXml);
+    } catch (error: any) {
+      console.error('Error in GET /api/public/export/barzok-live-sync.kml:', error);
+      res.status(500).json({ error: error.message || 'Failed to generate NetworkLink KML' });
+    }
+  });
+
+  // Public GeoJSON export endpoint for GIS & mapping interoperability
+  app.get('/api/public/export/geojson', async (req, res) => {
+    try {
+      const bundle = await getPublicMapBundle();
+      const includeDemo = req.query.includeDemo !== 'false';
+      const layerId = typeof req.query.layerId === 'string' && req.query.layerId ? req.query.layerId : undefined;
+      const placeId = typeof req.query.placeId === 'string' && req.query.placeId ? req.query.placeId : undefined;
+
+      const geoJson = generateBarzokGeoJson({
+        layers: bundle.layers as any,
+        places: bundle.places as any,
+        includeDemo,
+        layerId,
+        placeId,
+      });
+
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.json(geoJson);
+    } catch (error: any) {
+      console.error('Error in GET /api/public/export/geojson:', error);
+      res.status(500).json({ error: error.message || 'Failed to generate GeoJSON export' });
     }
   });
 
